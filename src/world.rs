@@ -137,11 +137,11 @@ impl KernelArchetype {
                 rng.gen_range(0.25..1.15) * falloff
             }
             Self::Reef => {
-                let sign = if ring % 2 == 0 { 1.0 } else { -0.45 };
+                let sign = if ring.is_multiple_of(2) { 1.0 } else { -0.45 };
                 sign * rng.gen_range(0.25..0.95)
             }
             Self::Spiral => {
-                let sign = if ring % 2 == 0 { 1.0 } else { -1.0 };
+                let sign = if ring.is_multiple_of(2) { 1.0 } else { -1.0 };
                 sign * rng.gen_range(0.25..1.20)
             }
             Self::Predator => {
@@ -192,7 +192,7 @@ impl Rule {
                 let angle = (dy as f32).atan2(dx as f32);
                 let mut weight = 0.0;
 
-                for ring in 0..ring_count {
+                for (ring, ring_weight) in ring_weights.iter().enumerate() {
                     let center = ((ring as f32 + 0.55) / ring_count as f32)
                         + rng.gen_range(-center_jitter..center_jitter);
                     let width = (base_width * rng.gen_range(0.72..1.34)).max(0.012);
@@ -210,7 +210,7 @@ impl Rule {
                         _ => 1.0,
                     };
 
-                    weight += shell * ring_weights[ring] * angular_wave * directional_bias;
+                    weight += shell * *ring_weight * angular_wave * directional_bias;
                 }
 
                 if rng.gen_bool(noise_mix as f64) {
@@ -653,7 +653,7 @@ impl World {
         for _ in 0..clusters {
             let cx = self.rng.gen_range(4..self.w - 4) as i32;
             let cy = self.rng.gen_range(3..self.h - 3) as i32;
-            let radius = self.rng.gen_range(3..9) as i32;
+            let radius = self.rng.gen_range(3..9);
 
             for y in -radius..=radius {
                 for x in -radius..=radius {
