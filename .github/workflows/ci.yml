@@ -34,6 +34,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: test
         run: cargo test --all-targets
+      - name: perf guard (release, >= 60 tps at 132x72)
+        if: runner.os == 'Linux'
+        run: cargo test --release --test perf -- --ignored --nocapture
 
   gpu-check:
     name: check --features gpu

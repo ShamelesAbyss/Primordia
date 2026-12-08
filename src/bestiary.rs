@@ -99,6 +99,19 @@ impl Bestiary {
             return Ok(None);
         };
 
+        // A full bestiary only admits species that beat its current worst;
+        // otherwise the new entry would be written and immediately pruned.
+        if self.entries.len() >= MAX_ENTRIES {
+            let worst = self
+                .entries
+                .iter()
+                .map(|entry| entry.score)
+                .fold(f32::INFINITY, f32::min);
+            if record.score.is_nan() || record.score <= worst {
+                return Ok(None);
+            }
+        }
+
         let now = unix_now();
         let morphology = morphology(record);
         let rarity = rarity(record);
@@ -151,7 +164,13 @@ impl Bestiary {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        self.entries.truncate(MAX_ENTRIES);
+        // Evict the lowest-scoring species and delete their entry files so
+        // the bestiary directory stays bounded by MAX_ENTRIES.
+        if self.entries.len() > MAX_ENTRIES {
+            for pruned in self.entries.split_off(MAX_ENTRIES) {
+                let _ = std::fs::remove_file(self.dir().join(format!("{}.json", pruned.id)));
+            }
+        }
         self.total_discoveries += 1;
         self.updated_at_unix = now;
         self.save()?;
@@ -195,7 +214,7 @@ fn promotion_reason(record: &RunRecord) -> Option<String> {
         return Some("strong drift signature".to_string());
     }
 
-    if record.channels >= 8 && record.entropy_score >= 0.380 && record.mass >= 0.055 {
+    if active_channels(record) >= 8 && record.entropy_score >= 0.380 && record.mass >= 0.055 {
         return Some("multi-channel ecological bloom".to_string());
     }
 
@@ -225,13 +244,13 @@ fn morphology(record: &RunRecord) -> String {
 fn rarity(record: &RunRecord) -> String {
     if record.score >= 0.78
         || (record.motion_score >= 0.120 && record.entropy_score >= 0.500)
-        || (record.channels >= 10 && record.entropy_score >= 0.620 && record.mass >= 0.080)
+        || (active_channels(record) >= 10 && record.entropy_score >= 0.620 && record.mass >= 0.080)
     {
         "mythic".to_string()
     } else if record.score >= 0.620
         || record.motion_score >= 0.085
         || record.entropy_score >= 0.540
-        || (record.channels >= 8 && record.entropy_score >= 0.430 && record.mass >= 0.050)
+        || (active_channels(record) >= 8 && record.entropy_score >= 0.430 && record.mass >= 0.050)
     {
         "rare".to_string()
     } else if record.score >= 0.480 || record.entropy_score >= 0.340 || record.motion_score >= 0.045
@@ -257,8 +276,22 @@ fn tags(record: &RunRecord) -> Vec<String> {
     if record.mass <= 0.080 {
         tags.push("sparse".to_string());
     }
-    if record.channels >= 6 {
-        tags.push("six-channel".to_string());
+    // Every world runs all 13 channels, so describe how many actually carry
+    // life and how evenly the biomass is spread across them.
+    let active = active_channels(record);
+    match active {
+        0 => {}
+        1 => tags.push("monochrome".to_string()),
+        2..=3 => tags.push("few-channel".to_string()),
+        4..=9 => tags.push("multi-channel".to_string()),
+        _ => tags.push("polychromatic".to_string()),
+    }
+    if let Some(share) = dominant_channel_share(record) {
+        if active > 1 && share >= 0.5 {
+            tags.push("dominated".to_string());
+        } else if active >= 6 && share <= 2.0 / active as f32 {
+            tags.push("balanced".to_string());
+        }
     }
     if record.rules >= 14 {
         tags.push("rule-rich".to_string());
@@ -278,6 +311,43 @@ fn tags(record: &RunRecord) -> Vec<String> {
     }
 
     tags
+}
+
+/// Minimum share of total channel mass for a channel to count as "alive".
+const ACTIVE_CHANNEL_SHARE: f32 = 0.03;
+
+/// Number of channels holding a meaningful share of the biomass. Falls back
+/// to the configured channel count for old records without channel masses.
+fn active_channels(record: &RunRecord) -> usize {
+    let total: f32 = record
+        .channel_masses
+        .iter()
+        .filter(|m| m.is_finite() && **m > 0.0)
+        .sum();
+    if record.channel_masses.is_empty() {
+        return record.channels;
+    }
+    if total <= 0.0 {
+        return 0;
+    }
+    record
+        .channel_masses
+        .iter()
+        .filter(|m| m.is_finite() && **m / total >= ACTIVE_CHANNEL_SHARE)
+        .count()
+}
+
+/// Fraction of total channel mass held by the heaviest channel.
+fn dominant_channel_share(record: &RunRecord) -> Option<f32> {
+    let masses = record
+        .channel_masses
+        .iter()
+        .filter(|m| m.is_finite() && **m > 0.0);
+    let total: f32 = masses.clone().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    Some(masses.fold(0.0, |a: f32, &m| a.max(m)) / total)
 }
 
 fn species_name(seed: u64, channels: usize, motion: f32, entropy: f32, morphology: &str) -> String {
@@ -412,6 +482,94 @@ mod tests {
         let t = tags(&r);
         assert!(t.contains(&"sparse".to_string()));
         assert!(t.contains(&"rule-rich".to_string()));
+    }
+
+    #[test]
+    fn channel_tags_reflect_active_channels() {
+        let with = |masses: Vec<f32>| {
+            let mut r = record(1, 0.0);
+            r.channel_masses = masses;
+            r
+        };
+        // Uniform over 13 channels.
+        let t = tags(&with(vec![0.01; 13]));
+        assert!(t.contains(&"polychromatic".to_string()));
+        assert!(t.contains(&"balanced".to_string()));
+        assert!(!t.iter().any(|t| t == "six-channel"));
+
+        // One channel carries everything (others below 3%).
+        let mut m = vec![0.0001; 13];
+        m[4] = 0.2;
+        let r = with(m);
+        assert_eq!(active_channels(&r), 1);
+        assert!(tags(&r).contains(&"monochrome".to_string()));
+
+        // Three live channels, one dominant.
+        let mut m = vec![0.0; 13];
+        m[0] = 0.6;
+        m[1] = 0.2;
+        m[2] = 0.2;
+        let t = tags(&with(m));
+        assert!(t.contains(&"few-channel".to_string()));
+        assert!(t.contains(&"dominated".to_string()));
+
+        // Extinct and legacy (no channel masses) records.
+        assert_eq!(active_channels(&with(vec![0.0; 13])), 0);
+        assert_eq!(active_channels(&with(Vec::new())), 13);
+        assert_eq!(active_channels(&with(vec![f32::NAN, 0.1])), 1);
+
+        // Bloom promotion requires many *active* channels, not just 13 slots.
+        let mut r = with(vec![0.0; 13]);
+        r.channel_masses[0] = 0.1;
+        r.entropy_score = 0.38;
+        r.mass = 0.055;
+        assert!(promotion_reason(&r).is_none());
+    }
+
+    #[test]
+    fn full_bestiary_prunes_entries_and_files() {
+        let tmp = TempDir::new("bestiary-prune");
+        let mut b = Bestiary::load_or_new_in(&tmp.0);
+        fs::create_dir_all(b.dir()).unwrap();
+        // Fill to capacity cheaply with placeholder entries + files.
+        let seed_entry = |b: &mut Bestiary, i: u64, score: f32| {
+            let id = format!("filler-{i}");
+            fs::write(b.dir().join(format!("{id}.json")), "{}").unwrap();
+            b.entries.push(BestiaryIndexEntry {
+                id,
+                species_name: String::new(),
+                seed: 1_000_000 + i,
+                score,
+                motion_score: 0.0,
+                entropy_score: 0.0,
+                mass: 0.0,
+                channels: 13,
+                rules: 0,
+                kernel_radius: 4,
+                morphology: String::new(),
+                rarity: String::new(),
+                tags: Vec::new(),
+                discovered_at_unix: 0,
+            });
+        };
+        for i in 0..MAX_ENTRIES as u64 {
+            seed_entry(&mut b, i, 0.70 + i as f32 * 0.0001);
+        }
+
+        // Promotable, but no better than the current worst: rejected, no file.
+        assert!(b.consider(&record(7, 0.65)).unwrap().is_none());
+        assert_eq!(b.entries.len(), MAX_ENTRIES);
+
+        // Better than the worst: admitted, worst evicted along with its file.
+        assert!(b.consider(&record(8, 0.9)).unwrap().is_some());
+        assert_eq!(b.entries.len(), MAX_ENTRIES);
+        assert!(b.entries.iter().all(|e| e.id != "filler-0"));
+        assert!(!b.dir().join("filler-0.json").exists());
+        let files = fs::read_dir(b.dir())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != "index.json")
+            .count();
+        assert_eq!(files, MAX_ENTRIES);
     }
 
     #[test]
