@@ -1,0 +1,184 @@
+//! Minimal, dependency-free command line parsing for Primordia.
+
+use std::fmt;
+
+/// What the binary should do after parsing arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Launch the interactive terminal UI.
+    Interactive(Options),
+    /// Run without a terminal UI and print a report.
+    Headless(Options),
+    Help,
+    Version,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Options {
+    /// Fixed universe seed. `None` means a fresh seed from the clock.
+    pub seed: Option<u64>,
+    /// Ticks to simulate in headless mode.
+    pub ticks: u64,
+    pub width: usize,
+    pub height: usize,
+    /// Emit machine-readable JSON in headless mode.
+    pub json: bool,
+    /// Print a report every N ticks in headless mode (0 = only at the end).
+    pub report_every: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            seed: None,
+            ticks: 600,
+            width: 132,
+            height: 72,
+            json: false,
+            report_every: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliError(pub String);
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+pub const USAGE: &str = "\
+primordia - infinite artificial life in your terminal
+
+USAGE:
+    primordia [OPTIONS]
+
+OPTIONS:
+    -s, --seed <SEED>      Universe seed (decimal or 0x-prefixed hex). Same seed, same universe.
+        --headless         Simulate without the terminal UI and print a report
+    -t, --ticks <N>        Ticks to simulate in headless mode [default: 600]
+        --size <WxH>       Field size for headless mode [default: 132x72]
+        --json             Headless report as JSON
+        --every <N>        Headless: print a report every N ticks
+    -h, --help             Print this help
+    -V, --version          Print version
+";
+
+fn parse_u64(flag: &str, value: Option<String>) -> Result<u64, CliError> {
+    let raw = value.ok_or_else(|| CliError(format!("{flag} needs a value")))?;
+    let parsed = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        raw.parse::<u64>()
+    };
+    parsed.map_err(|_| CliError(format!("{flag}: '{raw}' is not a valid number")))
+}
+
+fn parse_size(value: Option<String>) -> Result<(usize, usize), CliError> {
+    let raw = value.ok_or_else(|| CliError("--size needs a value like 132x72".into()))?;
+    let (w, h) = raw
+        .split_once(['x', 'X'])
+        .ok_or_else(|| CliError(format!("--size: '{raw}' should look like 132x72")))?;
+    let w: usize = w
+        .parse()
+        .map_err(|_| CliError(format!("--size: bad width '{w}'")))?;
+    let h: usize = h
+        .parse()
+        .map_err(|_| CliError(format!("--size: bad height '{h}'")))?;
+    if w < 24 || h < 12 {
+        return Err(CliError("--size: minimum field is 24x12".into()));
+    }
+    Ok((w, h))
+}
+
+/// Parse arguments (without the program name).
+pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliError> {
+    let mut opts = Options::default();
+    let mut headless = false;
+    let mut args = args.into_iter();
+
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = || inline.clone().or_else(|| args.next());
+
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
+            "--headless" => headless = true,
+            "--json" => opts.json = true,
+            "-s" | "--seed" => opts.seed = Some(parse_u64(&flag, value())?),
+            "-t" | "--ticks" => opts.ticks = parse_u64(&flag, value())?,
+            "--every" => opts.report_every = parse_u64(&flag, value())?,
+            "--size" => {
+                let (w, h) = parse_size(value())?;
+                opts.width = w;
+                opts.height = h;
+            }
+            other => return Err(CliError(format!("unknown argument '{other}'\n\n{USAGE}"))),
+        }
+    }
+
+    Ok(if headless {
+        Command::Headless(opts)
+    } else {
+        Command::Interactive(opts)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Command, CliError> {
+        parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn no_args_is_interactive_with_defaults() {
+        assert_eq!(p(&[]).unwrap(), Command::Interactive(Options::default()));
+    }
+
+    #[test]
+    fn parses_headless_run() {
+        let cmd = p(&[
+            "--headless",
+            "--seed",
+            "0xff",
+            "-t",
+            "50",
+            "--size=64x32",
+            "--json",
+        ])
+        .unwrap();
+        match cmd {
+            Command::Headless(o) => {
+                assert_eq!(o.seed, Some(255));
+                assert_eq!(o.ticks, 50);
+                assert_eq!((o.width, o.height), (64, 32));
+                assert!(o.json);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(p(&["--seed", "banana"]).is_err());
+        assert!(p(&["--size", "10x10"]).is_err());
+        assert!(p(&["--wat"]).is_err());
+        assert!(p(&["--ticks"]).is_err());
+    }
+
+    #[test]
+    fn help_and_version() {
+        assert_eq!(p(&["-h"]).unwrap(), Command::Help);
+        assert_eq!(p(&["--version"]).unwrap(), Command::Version);
+    }
+}

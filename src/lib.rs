@@ -1,0 +1,15 @@
+//! Primordia: infinite artificial life in the terminal.
+//!
+//! The library exposes the simulation core so it can be tested, benchmarked
+//! and driven headlessly; the `primordia` binary layers the terminal UI on top.
+
+pub mod bestiary;
+pub mod chronicle;
+pub mod classic_lenia;
+pub mod cli;
+pub mod genome;
+pub mod gpu;
+pub mod headless;
+pub mod world;
+
+pub use world::World;
