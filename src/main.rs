@@ -1,6 +1,10 @@
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    cursor,
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -10,19 +14,39 @@ use primordia::cli::{self, Command, Options};
 use primordia::genome::GenomeVault;
 use primordia::gpu::{self, GpuStatus};
 use primordia::headless;
+use primordia::ui::{
+    brush::{self, Brush},
+    color::{ColorDepth, Rgb},
+    export,
+    field::{self, Effects, FrameWidget, RenderInput, RenderMode, Renderer, Tint},
+    help,
+    palette::{Palette, PaletteChoice},
+    ring::{sparkline_bars, Ring},
+};
 use primordia::World;
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
-    style::{Color, Style},
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
-    Terminal,
+    widgets::{Block, Borders, Clear, Paragraph, Sparkline},
+    Frame, Terminal,
 };
 use std::{
     io,
+    path::Path,
     time::{Duration, Instant},
 };
+
+/// Base simulation rate at 1.0x speed.
+const BASE_TICKS_PER_SEC: f64 = 30.0;
+/// Target time between rendered frames.
+const RENDER_STEP: Duration = Duration::from_millis(33);
+/// Wall-clock budget for simulation work per loop iteration, so input and
+/// rendering stay responsive even when a single step is slow.
+const SIM_BUDGET: Duration = Duration::from_millis(22);
+const SPEEDS: [f64; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+const HISTORY: usize = 200;
 
 fn main() -> Result<()> {
     let command = match cli::parse(std::env::args().skip(1)) {
@@ -55,570 +79,1018 @@ fn main() -> Result<()> {
         Command::Interactive(opts) => opts,
     };
 
+    // Restore the terminal before the panic message is printed, otherwise it
+    // is swallowed by the alternate screen and the shell is left in raw mode.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        default_hook(info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let result = run(&mut terminal, &opts);
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    restore_terminal();
     terminal.show_cursor()?;
 
     result
 }
 
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    );
+}
+
+struct App {
+    world: World,
+    chronicle: Chronicle,
+    bestiary: Bestiary,
+    genome_vault: GenomeVault,
+    status_note: String,
+    gpu_live_enabled: bool,
+    #[cfg(feature = "gpu")]
+    real_lenia_gpu: Option<gpu::RealLeniaGpuEngine>,
+    extinction_ticks: u64,
+    extinction_threshold: u64,
+    extinction_rebirths: u64,
+
+    // UI state
+    mode: RenderMode,
+    renderer: Renderer,
+    palette_choice: PaletteChoice,
+    palette: Palette,
+    depth: ColorDepth,
+    paused: bool,
+    speed_idx: usize,
+    step_debt: f64,
+    brush: Brush,
+    show_help: bool,
+    show_telemetry: bool,
+    mass_hist: Ring<f32>,
+    entropy_hist: Ring<f32>,
+    motion_hist: Ring<f32>,
+    canvas: Rect,
+    started: Instant,
+    tps: f64,
+    tps_window: (Instant, u64),
+    /// Hook: optional universe name/status line (multiverse module).
+    universe_line: Option<String>,
+    /// Hook: optional backdrop tint field, `world.w * world.h` values 0..1.
+    tint: Option<(Vec<f32>, Rgb)>,
+}
+
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) -> Result<()> {
-    let mut chronicle = Chronicle::load_or_new();
-    let mut bestiary = Bestiary::load_or_new();
-    let mut genome_vault = GenomeVault::load_or_new();
+    let chronicle = Chronicle::load_or_new();
+    let bestiary = Bestiary::load_or_new();
+    let genome_vault = GenomeVault::load_or_new();
     let _gpu_status: GpuStatus = gpu::probe_gpu();
-    let mut world = match opts.seed {
+    let world = match opts.seed {
         Some(seed) => World::from_seed(seed, 132, 72, chronicle.suggest_bias()),
         None => World::new(132, 72, chronicle.suggest_bias()),
     };
-
-    let sim_step = Duration::from_millis(33);
-    let render_step = Duration::from_millis(33);
-
-    let mut last_sim_tick = Instant::now();
-    let mut last_render = Instant::now();
-    let mut status_note = format!(
+    let status_note = format!(
         "{}  {}  {}",
         chronicle.status(),
         bestiary.status(),
         genome_vault.status(),
     );
-    let mut gpu_live_enabled = false;
-    #[cfg(feature = "gpu")]
-    let mut real_lenia_gpu: Option<gpu::RealLeniaGpuEngine> = None;
-    let mut extinction_ticks: u64 = 0;
-    let extinction_threshold: u64 = 1000;
-    let mut extinction_rebirths: u64 = 0;
+    let palette_choice = PaletteChoice::Auto;
+    let palette = Palette::build(
+        palette_choice.resolve(world.seed),
+        world.seed,
+        world.channels,
+    );
+
+    let mut app = App {
+        world,
+        chronicle,
+        bestiary,
+        genome_vault,
+        status_note,
+        gpu_live_enabled: false,
+        #[cfg(feature = "gpu")]
+        real_lenia_gpu: None,
+        extinction_ticks: 0,
+        extinction_threshold: 1000,
+        extinction_rebirths: 0,
+        mode: RenderMode::HiRes,
+        renderer: Renderer::new(Effects::default()),
+        palette_choice,
+        palette,
+        depth: ColorDepth::detect(),
+        paused: false,
+        speed_idx: 2,
+        step_debt: 0.0,
+        brush: Brush::default(),
+        show_help: false,
+        show_telemetry: true,
+        mass_hist: Ring::new(HISTORY),
+        entropy_hist: Ring::new(HISTORY),
+        motion_hist: Ring::new(HISTORY),
+        canvas: Rect::default(),
+        started: Instant::now(),
+        tps: 0.0,
+        tps_window: (Instant::now(), 0),
+        universe_line: None,
+        tint: None,
+    };
+
+    let mut last_loop = Instant::now();
+    let mut next_render = Instant::now();
 
     loop {
-        while event::poll(Duration::from_millis(1))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => {
-                        let record = world.chronicle_record("quit_autosave");
-                        chronicle.record(record.clone());
-
-                        if bestiary.consider(&record)?.is_some() {
-                            let _ = genome_vault
-                                .save_snapshot(&world.genome_snapshot("bestiary_quit_autosave"))?;
-                        }
-
-                        chronicle.save()?;
-                        bestiary.save()?;
-                        genome_vault.save()?;
+        // Input: drain everything that is pending without blocking.
+        while event::poll(Duration::ZERO)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if app.handle_key(key)? {
                         return Ok(());
                     }
-                    KeyCode::Char('s') => {
-                        let record = world.chronicle_record("manual_save");
-                        chronicle.record(record.clone());
+                }
+                Event::Mouse(mouse) => app.handle_mouse(mouse),
+                _ => {}
+            }
+        }
 
-                        let discovery = bestiary.consider(&record)?;
-                        let genome_id =
-                            genome_vault.save_snapshot(&world.genome_snapshot("manual_save"))?;
+        // Simulation: accumulate fractional steps at the chosen speed and
+        // spend at most SIM_BUDGET of wall time on them per iteration.
+        let now = Instant::now();
+        let dt = now.duration_since(last_loop).as_secs_f64();
+        last_loop = now;
+        if !app.paused {
+            let rate = BASE_TICKS_PER_SEC * SPEEDS[app.speed_idx];
+            app.step_debt = (app.step_debt + dt * rate).min(rate * 0.25 + 1.0);
+            let sim_start = Instant::now();
+            while app.step_debt >= 1.0 && sim_start.elapsed() < SIM_BUDGET {
+                app.step_once()?;
+                app.step_debt -= 1.0;
+            }
+        }
+        app.update_tps();
 
-                        chronicle.save()?;
-                        bestiary.save()?;
-                        genome_vault.save()?;
+        if Instant::now() >= next_render {
+            terminal.draw(|frame| app.draw(frame))?;
+            next_render = Instant::now() + RENDER_STEP;
+        }
 
-                        status_note = if let Some(note) = discovery {
-                            format!("{} genome={}", note, genome_id)
-                        } else {
-                            format!(
-                                "saved genome={}  {}  {}  {}",
-                                genome_id,
-                                chronicle.status(),
-                                bestiary.status(),
-                                genome_vault.status(),
-                            )
-                        };
-                    }
-                    KeyCode::Char('r') => {
-                        let record = world.chronicle_record("rebirth");
-                        chronicle.record(record.clone());
+        // Idle until the next frame or input, whichever comes first.
+        if app.paused || app.step_debt < 1.0 {
+            let wait = next_render
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            event::poll(wait)?;
+        }
+    }
+}
 
-                        let discovery = bestiary.consider(&record)?;
-                        if discovery.is_some() {
-                            let _ = genome_vault
-                                .save_snapshot(&world.genome_snapshot("bestiary_rebirth"))?;
-                        }
+impl App {
+    fn update_tps(&mut self) {
+        let (start, tick0) = self.tps_window;
+        let elapsed = start.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            self.tps = self.world.tick.saturating_sub(tick0) as f64 / elapsed;
+            self.tps_window = (Instant::now(), self.world.tick);
+        }
+    }
 
-                        chronicle.save()?;
-                        bestiary.save()?;
-                        genome_vault.save()?;
+    fn save_all(&mut self) -> Result<()> {
+        self.chronicle.save()?;
+        self.bestiary.save()?;
+        self.genome_vault.save()?;
+        Ok(())
+    }
 
-                        world = World::new(world.w, world.h, chronicle.suggest_bias());
+    fn reseed_new_world(&mut self) {
+        for _ in 0..5 {
+            self.world.seed_life();
+        }
+        self.world.refresh_motion_baseline();
+    }
 
-                        status_note = if let Some(note) = discovery {
-                            format!("{}  {}", note, genome_vault.status())
-                        } else {
-                            format!(
-                                "reborn {}  {}  {}",
-                                chronicle.status(),
-                                bestiary.status(),
-                                genome_vault.status(),
-                            )
-                        };
-                    }
-                    KeyCode::Char('l') => match genome_vault.load_random_snapshot()? {
-                        Some((genome_id, snapshot)) => {
-                            world = World::from_genome_snapshot(snapshot, world.w, world.h);
-                            status_note = format!(
-                                "loaded genome={}  {}  {}  {}",
-                                genome_id,
-                                chronicle.status(),
-                                bestiary.status(),
-                                genome_vault.status(),
-                            );
-                        }
-                        None => {
-                            status_note =
-                                "no saved genomes yet, press s to save one first".to_string();
-                        }
-                    },
-                    KeyCode::Char('L') => match genome_vault.load_best_snapshot()? {
-                        Some((genome_id, snapshot)) => {
-                            world = World::from_genome_snapshot(snapshot, world.w, world.h);
-                            status_note = format!(
-                                "loaded best genome={}  {}  {}  {}",
-                                genome_id,
-                                chronicle.status(),
-                                bestiary.status(),
-                                genome_vault.status(),
-                            );
-                        }
-                        None => {
-                            status_note =
-                                "no saved genomes yet, press s to save one first".to_string();
-                        }
-                    },
-                    KeyCode::Char('m') => {
-                        let current = world.genome_snapshot("mutated_current_source");
-                        let child_snapshot = genome_vault.mutated_current_snapshot(&current)?;
-                        let child_id = genome_vault.save_snapshot(&child_snapshot)?;
+    fn vault_line(&self) -> String {
+        format!(
+            "{}  {}  {}",
+            self.chronicle.status(),
+            self.bestiary.status(),
+            self.genome_vault.status()
+        )
+    }
 
-                        world = World::from_genome_snapshot(child_snapshot, world.w, world.h);
-                        for _ in 0..5 {
-                            world.seed_life();
-                        }
-                        world.refresh_motion_baseline();
-
-                        chronicle.save()?;
-                        bestiary.save()?;
-                        genome_vault.save()?;
-
-                        status_note = format!(
-                            "mutated current={}  {}  {}  {}",
-                            child_id,
-                            chronicle.status(),
-                            bestiary.status(),
-                            genome_vault.status()
-                        );
-                    }
-                    KeyCode::Char('n') => match genome_vault.mutated_best_snapshot()? {
-                        Some((parent_id, child_snapshot)) => {
-                            let child_id = genome_vault.save_snapshot(&child_snapshot)?;
-                            world = World::from_genome_snapshot(child_snapshot, world.w, world.h);
-                            for _ in 0..5 {
-                                world.seed_life();
-                            }
-                            world.refresh_motion_baseline();
-
-                            chronicle.save()?;
-                            bestiary.save()?;
-                            genome_vault.save()?;
-
-                            status_note = format!(
-                                "spawned mutation={} parent={} {}",
-                                child_id,
-                                parent_id,
-                                genome_vault.status(),
-                            );
-                        }
-                        None => {
-                            status_note =
-                                "no genome available to mutate yet, press s first".to_string();
-                        }
-                    },
-                    KeyCode::Char('b') => match genome_vault.breed_best_two()? {
-                        Some((parent_a, parent_b, child_snapshot)) => {
-                            let child_id = genome_vault.save_snapshot(&child_snapshot)?;
-                            world = World::from_genome_snapshot(child_snapshot, world.w, world.h);
-                            for _ in 0..5 {
-                                world.seed_life();
-                            }
-                            world.refresh_motion_baseline();
-
-                            chronicle.save()?;
-                            bestiary.save()?;
-                            genome_vault.save()?;
-
-                            status_note = format!(
-                                "bred elite hybrid={} parents={} + {} {}",
-                                child_id,
-                                parent_a,
-                                parent_b,
-                                genome_vault.status(),
-                            );
-                        }
-                        None => {
-                            status_note =
-                                "need at least two saved genomes before breeding".to_string();
-                        }
-                    },
-                    KeyCode::Char('B') => match genome_vault.breed_random_two()? {
-                        Some((parent_a, parent_b, child_snapshot)) => {
-                            let child_id = genome_vault.save_snapshot(&child_snapshot)?;
-                            world = World::from_genome_snapshot(child_snapshot, world.w, world.h);
-                            for _ in 0..5 {
-                                world.seed_life();
-                            }
-                            world.refresh_motion_baseline();
-
-                            chronicle.save()?;
-                            bestiary.save()?;
-                            genome_vault.save()?;
-
-                            status_note = format!(
-                                "bred random hybrid={} parents={} + {} {}",
-                                child_id,
-                                parent_a,
-                                parent_b,
-                                genome_vault.status(),
-                            );
-                        }
-                        None => {
-                            status_note =
-                                "need at least two saved genomes before breeding".to_string();
-                        }
-                    },
-                    KeyCode::Char('g') => {
-                        gpu_live_enabled = !gpu_live_enabled;
-                        status_note = if gpu_live_enabled {
-                            "GPU LIVE MODE ENABLED: prototype shader backend active".to_string()
-                        } else {
-                            "CPU RAYON MODE ENABLED: full Primordia engine active".to_string()
-                        };
-                    }
-                    _ => {}
+    /// Returns `Ok(true)` when the app should quit.
+    fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if self.show_help {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('h') => {
+                    self.show_help = false;
+                    return Ok(false);
+                }
+                KeyCode::Char('q') => {}
+                _ => {
+                    self.show_help = false;
+                    return Ok(false);
                 }
             }
         }
 
-        let mut catchup = 0;
-        while last_sim_tick.elapsed() >= sim_step && catchup < 2 {
-            if gpu_live_enabled {
-                #[cfg(feature = "gpu")]
-                {
-                    let mut gpu_rules = Vec::with_capacity(world.rules.len());
-                    let mut gpu_taps = Vec::new();
+        let (w, h) = (self.world.w, self.world.h);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => {
+                let record = self.world.chronicle_record("quit_autosave");
+                self.chronicle.record(record.clone());
 
-                    for rule in &world.rules {
-                        let tap_start = gpu_taps.len() as u32;
-
-                        for tap in &rule.taps {
-                            gpu_taps.push(gpu::GpuTapData {
-                                dx: tap.dx,
-                                dy: tap.dy,
-                                weight: tap.weight,
-                                _pad: 0.0,
-                            });
-                        }
-
-                        gpu_rules.push(gpu::GpuRuleData {
-                            src_ch: rule.from as u32,
-                            to: rule.to as u32,
-                            tap_start,
-                            tap_count: rule.taps.len() as u32,
-                            mu: rule.mu,
-                            sigma: rule.sigma,
-                            weight: rule.weight,
-                            _pad: 0.0,
-                        });
-                    }
-
-                    let needs_engine = real_lenia_gpu
-                        .as_ref()
-                        .map(|engine| {
-                            !engine.matches(
-                                world.w as u32,
-                                world.h as u32,
-                                world.channels as u32,
-                                world.cells.len(),
-                                gpu_rules.len(),
-                                gpu_taps.len(),
-                            )
-                        })
-                        .unwrap_or(true);
-
-                    if needs_engine {
-                        match gpu::RealLeniaGpuEngine::new(
-                            world.w as u32,
-                            world.h as u32,
-                            world.channels as u32,
-                            world.cells.len(),
-                            gpu_rules.len(),
-                            gpu_taps.len(),
-                        ) {
-                            Ok(engine) => {
-                                real_lenia_gpu = Some(engine);
-                            }
-                            Err(err) => {
-                                gpu_live_enabled = false;
-                                real_lenia_gpu = None;
-                                status_note = format!("GPU init failed: {}, returned to CPU", err);
-                                world.step();
-                                last_sim_tick += sim_step;
-                                catchup += 1;
-                                continue;
-                            }
-                        }
-                    }
-
-                    let result = real_lenia_gpu
-                        .as_mut()
-                        .expect("GPU engine should exist after initialization")
-                        .step(&world.cells, &gpu_rules, &gpu_taps);
-
-                    match result {
-                        Ok(next_cells) if next_cells.len() == world.cells.len() => {
-                            world.cells = next_cells;
-                            world.tick = world.tick.saturating_add(1);
-                            world.update_motion_memory();
-                        }
-                        Ok(_) => {
-                            gpu_live_enabled = false;
-                            real_lenia_gpu = None;
-                            status_note =
-                                "GPU live disabled: readback size mismatch, returned to CPU"
-                                    .to_string();
-                            world.step();
-                        }
-                        Err(err) => {
-                            gpu_live_enabled = false;
-                            real_lenia_gpu = None;
-                            status_note = format!("GPU live disabled: {}, returned to CPU", err);
-                            world.step();
-                        }
-                    }
+                if self.bestiary.consider(&record)?.is_some() {
+                    let _ = self
+                        .genome_vault
+                        .save_snapshot(&self.world.genome_snapshot("bestiary_quit_autosave"))?;
                 }
 
-                #[cfg(not(feature = "gpu"))]
-                {
-                    gpu_live_enabled = false;
-                    status_note = "GPU live unavailable in CPU build, returned to CPU".to_string();
-                    world.step();
-                }
-            } else {
-                world.step();
+                self.save_all()?;
+                return Ok(true);
             }
-            if world.is_extinct() {
-                extinction_ticks = extinction_ticks.saturating_add(1);
-            } else {
-                extinction_ticks = 0;
+            KeyCode::Char('s') => {
+                let record = self.world.chronicle_record("manual_save");
+                self.chronicle.record(record.clone());
+
+                let discovery = self.bestiary.consider(&record)?;
+                let genome_id = self
+                    .genome_vault
+                    .save_snapshot(&self.world.genome_snapshot("manual_save"))?;
+
+                self.save_all()?;
+
+                self.status_note = if let Some(note) = discovery {
+                    format!("{} genome={}", note, genome_id)
+                } else {
+                    format!("saved genome={}  {}", genome_id, self.vault_line())
+                };
             }
+            KeyCode::Char('r') => {
+                let record = self.world.chronicle_record("rebirth");
+                self.chronicle.record(record.clone());
 
-            if extinction_ticks >= extinction_threshold {
-                let record = world.chronicle_record("extinction_resuscitation");
-                chronicle.record(record.clone());
-
-                let discovery = bestiary.consider(&record)?;
+                let discovery = self.bestiary.consider(&record)?;
                 if discovery.is_some() {
-                    let _ = genome_vault.save_snapshot(
-                        &world.genome_snapshot("bestiary_extinction_resuscitation"),
-                    )?;
+                    let _ = self
+                        .genome_vault
+                        .save_snapshot(&self.world.genome_snapshot("bestiary_rebirth"))?;
                 }
 
-                extinction_rebirths = extinction_rebirths.saturating_add(1);
+                self.save_all()?;
 
-                let recovery_cause;
+                self.world = World::new(w, h, self.chronicle.suggest_bias());
 
-                if let Some((parent_id, child_snapshot)) = genome_vault.mutated_best_snapshot()? {
-                    let child_id = genome_vault.save_snapshot(&child_snapshot)?;
-                    world.inject_genome_snapshot(child_snapshot);
-
-                    recovery_cause = format!(
-                        "memory mutation injection child={} parent={}",
-                        child_id, parent_id
-                    );
-                } else if let Some((parent_a, parent_b, child_snapshot)) =
-                    genome_vault.breed_best_two()?
-                {
-                    let child_id = genome_vault.save_snapshot(&child_snapshot)?;
-                    world.inject_genome_snapshot(child_snapshot);
-
-                    recovery_cause = format!(
-                        "hybrid memory injection child={} parents={}+{}",
-                        child_id, parent_a, parent_b
-                    );
-                } else if let Some((genome_id, snapshot)) = genome_vault.load_best_snapshot()? {
-                    world.inject_genome_snapshot(snapshot);
-
-                    recovery_cause = format!("best genome injection genome={}", genome_id);
+                self.status_note = if let Some(note) = discovery {
+                    format!("{}  {}", note, self.genome_vault.status())
                 } else {
-                    world = World::new(world.w, world.h, chronicle.suggest_bias());
-                    for _ in 0..8 {
-                        world.seed_life();
-                    }
-                    world.refresh_motion_baseline();
-
-                    recovery_cause = "fresh memory-biased rebirth".to_string();
+                    format!("reborn {}", self.vault_line())
+                };
+            }
+            KeyCode::Char('l') => match self.genome_vault.load_random_snapshot()? {
+                Some((genome_id, snapshot)) => {
+                    self.world = World::from_genome_snapshot(snapshot, w, h);
+                    self.status_note =
+                        format!("loaded genome={}  {}", genome_id, self.vault_line());
                 }
+                None => {
+                    self.status_note = "no saved genomes yet, press s to save one first".into();
+                }
+            },
+            KeyCode::Char('L') => match self.genome_vault.load_best_snapshot()? {
+                Some((genome_id, snapshot)) => {
+                    self.world = World::from_genome_snapshot(snapshot, w, h);
+                    self.status_note =
+                        format!("loaded best genome={}  {}", genome_id, self.vault_line());
+                }
+                None => {
+                    self.status_note = "no saved genomes yet, press s to save one first".into();
+                }
+            },
+            KeyCode::Char('m') => {
+                let current = self.world.genome_snapshot("mutated_current_source");
+                let child_snapshot = self.genome_vault.mutated_current_snapshot(&current)?;
+                let child_id = self.genome_vault.save_snapshot(&child_snapshot)?;
 
-                extinction_ticks = 0;
+                self.world = World::from_genome_snapshot(child_snapshot, w, h);
+                self.reseed_new_world();
+                self.save_all()?;
 
-                chronicle.save()?;
-                bestiary.save()?;
-                genome_vault.save()?;
+                self.status_note = format!("mutated current={}  {}", child_id, self.vault_line());
+            }
+            KeyCode::Char('n') => match self.genome_vault.mutated_best_snapshot()? {
+                Some((parent_id, child_snapshot)) => {
+                    let child_id = self.genome_vault.save_snapshot(&child_snapshot)?;
+                    self.world = World::from_genome_snapshot(child_snapshot, w, h);
+                    self.reseed_new_world();
+                    self.save_all()?;
 
-                status_note = if let Some(note) = discovery {
-                    format!(
-                        "CAUSE=EXTINCTION RECOVERY #{}  {}  {}  {}",
-                        extinction_rebirths,
-                        recovery_cause,
-                        note,
-                        genome_vault.status(),
-                    )
+                    self.status_note = format!(
+                        "spawned mutation={} parent={} {}",
+                        child_id,
+                        parent_id,
+                        self.genome_vault.status(),
+                    );
+                }
+                None => {
+                    self.status_note = "no genome available to mutate yet, press s first".into();
+                }
+            },
+            KeyCode::Char('b') => match self.genome_vault.breed_best_two()? {
+                Some((parent_a, parent_b, child_snapshot)) => {
+                    let child_id = self.genome_vault.save_snapshot(&child_snapshot)?;
+                    self.world = World::from_genome_snapshot(child_snapshot, w, h);
+                    self.reseed_new_world();
+                    self.save_all()?;
+
+                    self.status_note = format!(
+                        "bred elite hybrid={} parents={} + {} {}",
+                        child_id,
+                        parent_a,
+                        parent_b,
+                        self.genome_vault.status(),
+                    );
+                }
+                None => {
+                    self.status_note = "need at least two saved genomes before breeding".into();
+                }
+            },
+            KeyCode::Char('B') => match self.genome_vault.breed_random_two()? {
+                Some((parent_a, parent_b, child_snapshot)) => {
+                    let child_id = self.genome_vault.save_snapshot(&child_snapshot)?;
+                    self.world = World::from_genome_snapshot(child_snapshot, w, h);
+                    self.reseed_new_world();
+                    self.save_all()?;
+
+                    self.status_note = format!(
+                        "bred random hybrid={} parents={} + {} {}",
+                        child_id,
+                        parent_a,
+                        parent_b,
+                        self.genome_vault.status(),
+                    );
+                }
+                None => {
+                    self.status_note = "need at least two saved genomes before breeding".into();
+                }
+            },
+            KeyCode::Char('g') => {
+                self.gpu_live_enabled = !self.gpu_live_enabled;
+                self.status_note = if self.gpu_live_enabled {
+                    "GPU LIVE MODE ENABLED: prototype shader backend active".to_string()
                 } else {
-                    format!(
-                        "CAUSE=EXTINCTION RECOVERY #{}  {}  runs={}  {}  {}  {}",
-                        extinction_rebirths,
-                        recovery_cause,
-                        chronicle.total_runs_recorded,
-                        chronicle.status(),
-                        bestiary.status(),
-                        genome_vault.status(),
-                    )
+                    "CPU RAYON MODE ENABLED: full Primordia engine active".to_string()
                 };
             }
 
-            last_sim_tick += sim_step;
-            catchup += 1;
+            // --- time ---
+            KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                self.step_debt = 0.0;
+                self.status_note = if self.paused {
+                    "paused  (. to single-step, space to resume)".into()
+                } else {
+                    "resumed".into()
+                };
+            }
+            KeyCode::Char('.') => {
+                if self.paused {
+                    self.step_once()?;
+                    self.status_note = format!("stepped to tick {}", self.world.tick);
+                } else {
+                    self.status_note = "single-step works while paused (space)".into();
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.speed_idx = (self.speed_idx + 1).min(SPEEDS.len() - 1);
+                self.status_note = format!("sim speed {}x", fmt_speed(SPEEDS[self.speed_idx]));
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.speed_idx = self.speed_idx.saturating_sub(1);
+                self.status_note = format!("sim speed {}x", fmt_speed(SPEEDS[self.speed_idx]));
+            }
+
+            // --- vision ---
+            KeyCode::Char('v') => {
+                self.mode = self.mode.next();
+                self.status_note = format!("view: {}", self.mode.name());
+            }
+            KeyCode::Char('P') => {
+                self.palette_choice = self.palette_choice.next();
+                let label = match self.palette_choice {
+                    PaletteChoice::Auto => format!(
+                        "auto ({})",
+                        self.palette_choice.resolve(self.world.seed).name()
+                    ),
+                    PaletteChoice::Fixed(s) => s.name().to_string(),
+                };
+                self.status_note = format!("palette: {label}");
+            }
+            KeyCode::Char('T') => {
+                self.renderer.fx.trails = !self.renderer.fx.trails;
+                self.status_note = format!("motion trails {}", on_off(self.renderer.fx.trails));
+            }
+            KeyCode::Char('x') => {
+                let on = !(self.renderer.fx.relief && self.renderer.fx.bloom);
+                self.renderer.fx.relief = on;
+                self.renderer.fx.bloom = on;
+                self.renderer.shed = 0;
+                self.status_note = format!("relief + bloom {}", on_off(on));
+            }
+            KeyCode::Char('D') => {
+                self.renderer.fx.backdrop = !self.renderer.fx.backdrop;
+                self.status_note =
+                    format!("deep-sea backdrop {}", on_off(self.renderer.fx.backdrop));
+            }
+            KeyCode::Char('C') => {
+                self.depth = self.depth.toggle();
+                self.status_note = format!("color depth {}", self.depth.name());
+            }
+            KeyCode::Char('t') => self.show_telemetry = !self.show_telemetry,
+            KeyCode::Char('p') => self.export_snapshot(),
+            KeyCode::Char('?') | KeyCode::Char('h') => self.show_help = true,
+
+            // --- brush ---
+            KeyCode::Char('c') => {
+                self.brush.cycle(self.world.channels);
+                self.status_note = format!("brush {}", self.brush_label());
+            }
+            KeyCode::Char('[') => self.brush.shrink(),
+            KeyCode::Char(']') => self.brush.grow(),
+            KeyCode::Char(d) if d.is_ascii_digit() => {
+                self.status_note = if self.brush.select_digit(d, self.world.channels) {
+                    format!("brush {}", self.brush_label())
+                } else {
+                    format!("no channel {d} in this universe")
+                };
+            }
+            _ => {}
         }
-        if last_render.elapsed() < render_step {
-            continue;
+        Ok(false)
+    }
+
+    fn handle_mouse(&mut self, m: MouseEvent) {
+        if self.show_help {
+            return;
         }
-        last_render = Instant::now();
+        match m.kind {
+            MouseEventKind::ScrollUp => self.brush.grow(),
+            MouseEventKind::ScrollDown => self.brush.shrink(),
+            MouseEventKind::Down(button) | MouseEventKind::Drag(button) => {
+                let Some((fx, fy)) = field::screen_to_field(
+                    m.column,
+                    m.row,
+                    self.canvas,
+                    self.mode,
+                    self.world.w,
+                    self.world.h,
+                ) else {
+                    return;
+                };
+                let aspect = self.mode.pixel_aspect();
+                match button {
+                    MouseButton::Left => {
+                        let brush = self.brush;
+                        let mut rng = rand::thread_rng();
+                        brush::paint(&mut self.world, fx, fy, &brush, aspect, || {
+                            rand::Rng::gen::<f32>(&mut rng)
+                        });
+                    }
+                    MouseButton::Right => {
+                        brush::erase(&mut self.world, fx, fy, self.brush.radius, aspect);
+                    }
+                    MouseButton::Middle => {}
+                }
+            }
+            _ => {}
+        }
+    }
 
-        terminal.draw(|frame| {
-            let area = frame.size();
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(8),
-                    Constraint::Min(10),
-                    Constraint::Length(5),
-                ])
-                .split(area);
+    fn brush_label(&self) -> String {
+        format!(
+            "{} r={}",
+            self.world.channel_display_name(self.brush.channel),
+            self.brush.radius as u32
+        )
+    }
 
-            let canvas_w = chunks[1].width.saturating_sub(2) as usize;
-            let canvas_h = chunks[1].height.saturating_sub(2) as usize;
-            world.resize(canvas_w, canvas_h);
+    fn export_snapshot(&mut self) {
+        match export::write_snapshot(
+            Path::new(export::SNAPSHOT_DIR),
+            &self.world,
+            &self.palette,
+            &self.renderer.frame,
+        ) {
+            Ok((ans, ppm)) => {
+                self.status_note = format!("snapshot {} + {}", ans.display(), ppm.display());
+            }
+            Err(err) => self.status_note = format!("snapshot failed: {err}"),
+        }
+    }
 
+    /// Advance the simulation by one tick (CPU or GPU), including extinction
+    /// recovery and telemetry sampling.
+    fn step_once(&mut self) -> Result<()> {
+        if self.gpu_live_enabled {
+            self.gpu_step();
+        } else {
+            self.world.step();
+        }
+
+        self.mass_hist.push(self.world.mass());
+        self.entropy_hist.push(self.world.entropy_score);
+        self.motion_hist.push(self.world.motion_score);
+
+        if self.world.is_extinct() {
+            self.extinction_ticks = self.extinction_ticks.saturating_add(1);
+        } else {
+            self.extinction_ticks = 0;
+        }
+
+        if self.extinction_ticks >= self.extinction_threshold {
+            self.recover_from_extinction()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    fn gpu_step(&mut self) {
+        self.gpu_live_enabled = false;
+        self.status_note = "GPU live unavailable in CPU build, returned to CPU".to_string();
+        self.world.step();
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu_step(&mut self) {
+        let world = &mut self.world;
+        let mut gpu_rules = Vec::with_capacity(world.rules.len());
+        let mut gpu_taps = Vec::new();
+
+        for rule in &world.rules {
+            let tap_start = gpu_taps.len() as u32;
+
+            for tap in &rule.taps {
+                gpu_taps.push(gpu::GpuTapData {
+                    dx: tap.dx,
+                    dy: tap.dy,
+                    weight: tap.weight,
+                    _pad: 0.0,
+                });
+            }
+
+            gpu_rules.push(gpu::GpuRuleData {
+                src_ch: rule.from as u32,
+                to: rule.to as u32,
+                tap_start,
+                tap_count: rule.taps.len() as u32,
+                mu: rule.mu,
+                sigma: rule.sigma,
+                weight: rule.weight,
+                _pad: 0.0,
+            });
+        }
+
+        let needs_engine = self
+            .real_lenia_gpu
+            .as_ref()
+            .map(|engine| {
+                !engine.matches(
+                    world.w as u32,
+                    world.h as u32,
+                    world.channels as u32,
+                    world.cells.len(),
+                    gpu_rules.len(),
+                    gpu_taps.len(),
+                )
+            })
+            .unwrap_or(true);
+
+        if needs_engine {
+            match gpu::RealLeniaGpuEngine::new(
+                world.w as u32,
+                world.h as u32,
+                world.channels as u32,
+                world.cells.len(),
+                gpu_rules.len(),
+                gpu_taps.len(),
+            ) {
+                Ok(engine) => {
+                    self.real_lenia_gpu = Some(engine);
+                }
+                Err(err) => {
+                    self.gpu_live_enabled = false;
+                    self.real_lenia_gpu = None;
+                    self.status_note = format!("GPU init failed: {}, returned to CPU", err);
+                    world.step();
+                    return;
+                }
+            }
+        }
+
+        let result = self
+            .real_lenia_gpu
+            .as_mut()
+            .expect("GPU engine should exist after initialization")
+            .step(&world.cells, &gpu_rules, &gpu_taps);
+
+        match result {
+            Ok(next_cells) if next_cells.len() == world.cells.len() => {
+                world.cells = next_cells;
+                world.tick = world.tick.saturating_add(1);
+                world.update_motion_memory();
+            }
+            Ok(_) => {
+                self.gpu_live_enabled = false;
+                self.real_lenia_gpu = None;
+                self.status_note =
+                    "GPU live disabled: readback size mismatch, returned to CPU".to_string();
+                world.step();
+            }
+            Err(err) => {
+                self.gpu_live_enabled = false;
+                self.real_lenia_gpu = None;
+                self.status_note = format!("GPU live disabled: {}, returned to CPU", err);
+                world.step();
+            }
+        }
+    }
+
+    fn recover_from_extinction(&mut self) -> Result<()> {
+        let record = self.world.chronicle_record("extinction_resuscitation");
+        self.chronicle.record(record.clone());
+
+        let discovery = self.bestiary.consider(&record)?;
+        if discovery.is_some() {
+            let _ = self.genome_vault.save_snapshot(
+                &self
+                    .world
+                    .genome_snapshot("bestiary_extinction_resuscitation"),
+            )?;
+        }
+
+        self.extinction_rebirths = self.extinction_rebirths.saturating_add(1);
+
+        let recovery_cause;
+
+        if let Some((parent_id, child_snapshot)) = self.genome_vault.mutated_best_snapshot()? {
+            let child_id = self.genome_vault.save_snapshot(&child_snapshot)?;
+            self.world.inject_genome_snapshot(child_snapshot);
+
+            recovery_cause = format!(
+                "memory mutation injection child={} parent={}",
+                child_id, parent_id
+            );
+        } else if let Some((parent_a, parent_b, child_snapshot)) =
+            self.genome_vault.breed_best_two()?
+        {
+            let child_id = self.genome_vault.save_snapshot(&child_snapshot)?;
+            self.world.inject_genome_snapshot(child_snapshot);
+
+            recovery_cause = format!(
+                "hybrid memory injection child={} parents={}+{}",
+                child_id, parent_a, parent_b
+            );
+        } else if let Some((genome_id, snapshot)) = self.genome_vault.load_best_snapshot()? {
+            self.world.inject_genome_snapshot(snapshot);
+
+            recovery_cause = format!("best genome injection genome={}", genome_id);
+        } else {
+            self.world = World::new(self.world.w, self.world.h, self.chronicle.suggest_bias());
+            for _ in 0..8 {
+                self.world.seed_life();
+            }
+            self.world.refresh_motion_baseline();
+
+            recovery_cause = "fresh memory-biased rebirth".to_string();
+        }
+
+        self.extinction_ticks = 0;
+
+        self.save_all()?;
+
+        self.status_note = if let Some(note) = discovery {
+            format!(
+                "CAUSE=EXTINCTION RECOVERY #{}  {}  {}  {}",
+                self.extinction_rebirths,
+                recovery_cause,
+                note,
+                self.genome_vault.status(),
+            )
+        } else {
+            format!(
+                "CAUSE=EXTINCTION RECOVERY #{}  {}  runs={}  {}",
+                self.extinction_rebirths,
+                recovery_cause,
+                self.chronicle.total_runs_recorded,
+                self.vault_line(),
+            )
+        };
+        Ok(())
+    }
+
+    fn ensure_palette(&mut self) {
+        let scheme = self.palette_choice.resolve(self.world.seed);
+        if !self
+            .palette
+            .matches(scheme, self.world.seed, self.world.channels)
+        {
+            self.palette = Palette::build(scheme, self.world.seed, self.world.channels);
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.size();
+        let compact = area.height < 30 || area.width < 90;
+        let header_lines = if compact { 3 } else { 5 } + self.universe_line.is_some() as u16;
+        let telemetry_h = if self.show_telemetry && area.height >= 20 {
+            4
+        } else {
+            0
+        };
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(header_lines + 2),
+                Constraint::Length(telemetry_h),
+                Constraint::Min(4),
+                Constraint::Length(1),
+            ])
+            .split(area);
+
+        let field_block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(
+                format!(
+                    " Living Field · {} · {} ",
+                    self.mode.name(),
+                    self.palette.scheme.name()
+                ),
+                Style::default().fg(Color::Gray),
+            ))
+            .border_style(Style::default().fg(Color::DarkGray));
+        let canvas = field_block.inner(chunks[2]);
+        self.canvas = canvas;
+
+        // Grow the field to cover the canvas at the mode's resolution.
+        let (fw, fh) = self
+            .mode
+            .field_size(canvas.width as usize, canvas.height as usize);
+        self.world.resize(fw, fh);
+        self.ensure_palette();
+
+        // Render the field first so the header can report its cost.
+        let tint = self.tint.as_ref().and_then(|(field, color)| {
+            (field.len() == self.world.w * self.world.h).then_some(Tint {
+                field,
+                color: *color,
+            })
+        });
+        let input = RenderInput {
+            world: &self.world,
+            mode: self.mode,
+            palette: &self.palette,
+            tint,
+            time: self.started.elapsed().as_secs_f32(),
+        };
+        self.renderer
+            .render(&input, canvas.width as usize, canvas.height as usize);
+
+        frame.render_widget(self.header(compact, chunks[0].width), chunks[0]);
+        if telemetry_h > 0 {
+            self.draw_telemetry(frame, chunks[1]);
+        }
+        frame.render_widget(field_block, chunks[2]);
+        frame.render_widget(
+            FrameWidget {
+                frame: &self.renderer.frame,
+                depth: self.depth,
+            },
+            canvas,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                help::HINT,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            chunks[3],
+        );
+
+        if self.show_help {
+            self.draw_help(frame, area);
+        }
+    }
+
+    fn header(&self, compact: bool, width: u16) -> Paragraph<'static> {
+        let world = &self.world;
+        let state = if self.paused {
+            Span::styled(
+                "PAUSED",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled("LIVE", Style::default().fg(Color::Green))
+        };
+        let brush_color = self.palette.label_color(self.brush.channel);
+        let mut title = vec![
+            Span::styled(
+                "PRIMORDIA",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            state,
+            Span::raw(format!(
+                "  {}x  {:.1}t/s  ",
+                fmt_speed(SPEEDS[self.speed_idx]),
+                self.tps
+            )),
+            Span::styled("●", Style::default().fg(brush_color)),
+            Span::raw(format!(" {}", self.brush_label())),
+        ];
+        if width >= 70 {
+            title.push(Span::styled(
+                format!("  {}/{}", self.mode.name(), self.palette.scheme.name()),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+
+        let mut lines = vec![Line::from(title)];
+        if let Some(u) = &self.universe_line {
+            lines.push(Line::from(Span::styled(
+                u.clone(),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+
+        if compact {
+            lines.push(Line::from(format!(
+                "seed={} tick={} mass={:.4} mot={:.3} ent={:.3} {}x{}",
+                world.seed,
+                world.tick,
+                world.mass(),
+                world.motion_score,
+                world.entropy_score,
+                world.w,
+                world.h
+            )));
+        } else {
+            lines.push(Line::from(format!(
+                "seed={}  tick={}  visible={}/{}  mass={:.4}  motion={:.3}  entropy={:.3}  field={}x{}",
+                world.seed,
+                world.tick,
+                world.visible_cells(),
+                world.w * world.h,
+                world.mass(),
+                world.motion_score,
+                world.entropy_score,
+                world.w,
+                world.h
+            )));
+            lines.push(Line::from(vec![
+                Span::raw(format!(
+                    "channels={}  rules={}  base_rules={}  kernel_radius={}  ",
+                    world.channels,
+                    world.rules.len(),
+                    world.base_rules,
+                    world.radius
+                )),
+                Span::styled(
+                    format!(
+                        "fx={}  {}  {:.1}ms",
+                        self.renderer.fx_label(),
+                        self.depth.name(),
+                        self.renderer.frame_ms
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
             let mut mass_spans = Vec::new();
             for c in 0..world.channels {
                 let mass = world.channel_mass(c);
-
                 if mass > 0.0001 {
                     mass_spans.push(Span::styled(
                         format!("{}={:.3}  ", world.channel_display_name(c), mass),
-                        Style::default().fg(world.channel_display_color(c)),
+                        Style::default().fg(self.palette.label_color(c)),
                     ));
                 }
             }
-
             if mass_spans.is_empty() {
                 mass_spans.push(Span::styled(
                     "channels dormant",
                     Style::default().fg(Color::DarkGray),
                 ));
             }
+            lines.push(Line::from(mass_spans));
+        }
+        lines.push(Line::from(Span::styled(
+            self.status_note.clone(),
+            Style::default().fg(Color::Gray),
+        )));
 
-            let header = Paragraph::new(vec![
-                Line::from(vec![
-                    Span::styled("PRIMORDIA", Style::default().fg(Color::Magenta)),
-                    Span::raw("  |  randomized multi-channel Lenia genome"),
-                ]),
-                Line::from(format!(
-                    "seed={}  tick={}  visible={}/{}  mass={:.4}  motion={:.3}  entropy={:.3}  field={}x{}",
-                    world.seed,
-                    world.tick,
-                    world.visible_cells(),
-                    world.w * world.h,
-                    world.mass(),
-                    world.motion_score,
-                    world.entropy_score,
-                    world.w,
-                    world.h
-                )),
-                Line::from(format!(
-                    "channels={}  rules={}  base_rules={}  kernel_radius={}",
-                    world.channels,
-                    world.rules.len(),
-                    world.base_rules,
-                    world.radius
-                )),
-                Line::from(mass_spans),
-                Line::from(status_note.clone()),
-            ])
-            .block(Block::default().borders(Borders::ALL).title("Genesis Core"));
-            frame.render_widget(header, chunks[0]);
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Genesis Core")
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+    }
 
-            let mut lines = Vec::with_capacity(world.h);
-            for y in 0..world.h {
-                let mut spans = Vec::with_capacity(world.w);
-                for x in 0..world.w {
-                    let (glyph, color) = world.cell_visual(x, y);
-                    spans.push(Span::styled(glyph, Style::default().fg(color)));
-                }
-                lines.push(Line::from(spans));
+    fn draw_telemetry(&self, frame: &mut Frame, area: Rect) {
+        let wide = area.width >= 120;
+        let constraints: Vec<Constraint> = if wide {
+            vec![Constraint::Ratio(1, 3); 3]
+        } else {
+            vec![Constraint::Ratio(1, 2); 2]
+        };
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(constraints)
+            .split(area);
+
+        let series: [(&str, &Ring<f32>, Color); 3] = [
+            ("mass", &self.mass_hist, Color::Rgb(120, 220, 255)),
+            ("entropy", &self.entropy_hist, Color::Rgb(255, 170, 90)),
+            ("motion", &self.motion_hist, Color::Rgb(170, 255, 140)),
+        ];
+        for (i, (name, ring, color)) in series.iter().enumerate().take(cols.len()) {
+            let inner_w = cols[i].width.saturating_sub(2) as usize;
+            let samples = ring.tail(inner_w);
+            let bars = sparkline_bars(&samples, 100);
+            let last = ring.last().unwrap_or(0.0);
+            let spark = Sparkline::default()
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::DarkGray))
+                        .title(Span::styled(
+                            format!(" {name} {last:.4} "),
+                            Style::default().fg(*color),
+                        )),
+                )
+                .data(&bars)
+                .max(101)
+                .style(Style::default().fg(*color));
+            frame.render_widget(spark, cols[i]);
+        }
+    }
+
+    fn draw_help(&self, frame: &mut Frame, area: Rect) {
+        let mut lines = Vec::new();
+        for (si, (section, binds)) in help::BINDINGS.iter().enumerate() {
+            if si > 0 {
+                lines.push(Line::raw(""));
             }
+            lines.push(Line::from(Span::styled(
+                *section,
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for (k, d) in binds.iter() {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {k:<13}"), Style::default().fg(Color::Cyan)),
+                    Span::raw(*d),
+                ]));
+            }
+        }
+        let rect = help::centered_rect(56, help::line_count() as u16 + 2, area);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Primordia · keys (any key closes) ")
+                    .border_style(Style::default().fg(Color::Magenta)),
+            ),
+            rect,
+        );
+    }
+}
 
-            let canvas = Paragraph::new(lines)
-                .block(Block::default().borders(Borders::ALL).title("Living Field"));
-            frame.render_widget(canvas, chunks[1]);
+fn fmt_speed(s: f64) -> String {
+    if s < 1.0 {
+        format!("{s:.2}")
+    } else {
+        format!("{s:.0}")
+    }
+}
 
-            let footer = Paragraph::new(vec![
-                Line::from(vec![
-                    Span::styled("q", Style::default().fg(Color::Red)),
-                    Span::raw(" quit  "),
-                    Span::styled("s", Style::default().fg(Color::Green)),
-                    Span::raw(" save  "),
-                    Span::styled("r", Style::default().fg(Color::Yellow)),
-                    Span::raw(" rebirth  "),
-                    Span::styled("g", Style::default().fg(Color::Cyan)),
-                    Span::raw(" cpu/gpu"),
-                ]),
-                Line::from(vec![
-                    Span::styled("l", Style::default().fg(Color::LightBlue)),
-                    Span::raw(" load random  "),
-                    Span::styled("L", Style::default().fg(Color::LightBlue)),
-                    Span::raw(" load best  "),
-                    Span::styled("m", Style::default().fg(Color::Magenta)),
-                    Span::raw(" mutate current  "),
-                    Span::styled("n", Style::default().fg(Color::Magenta)),
-                    Span::raw(" mutate best"),
-                ]),
-                Line::from(vec![
-                    Span::styled("b", Style::default().fg(Color::LightGreen)),
-                    Span::raw(" breed best two  "),
-                    Span::styled("B", Style::default().fg(Color::LightGreen)),
-                    Span::raw(" breed random two"),
-                ]),
-            ])
-            .block(Block::default().borders(Borders::ALL).title("Controls"));
-            frame.render_widget(footer, chunks[2]);
-        })?;
+fn on_off(b: bool) -> &'static str {
+    if b {
+        "on"
+    } else {
+        "off"
     }
 }

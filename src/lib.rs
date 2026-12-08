@@ -10,6 +10,7 @@ pub mod cli;
 pub mod genome;
 pub mod gpu;
 pub mod headless;
+pub mod ui;
 pub mod world;
 
 pub use world::World;
