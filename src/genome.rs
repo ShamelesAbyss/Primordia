@@ -2,16 +2,18 @@ use anyhow::Result;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io::Write,
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
 };
 
-use crate::chronicle::unix_now;
+use crate::chronicle::{
+    default_root, read_json_or_quarantine, unix_now, write_atomic, DEFAULT_SAVE_ROOT,
+};
+use crate::world::{MAX_CHANNELS, MAX_RADIUS, MAX_RULES, MIN_CHANNELS, MIN_RADIUS, MIN_RULES};
 
-const GENOME_DIR: &str = "saves/genomes";
-const GENOME_INDEX: &str = "saves/genomes/index.json";
-const MAX_GENOMES: usize = 512;
+const GENOME_SUBDIR: &str = "genomes";
+const INDEX_FILE: &str = "index.json";
+pub const MAX_GENOMES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelTapGenome {
@@ -101,20 +103,29 @@ pub struct GenomeVault {
     pub updated_at_unix: u64,
     pub total_saved: u64,
     pub entries: Vec<GenomeIndexEntry>,
+    /// Save root this vault persists into (files live in `<root>/genomes`).
+    #[serde(skip, default = "default_root")]
+    pub root: PathBuf,
 }
 
 impl GenomeVault {
+    /// Load from (or create in) the default `saves/` directory.
     pub fn load_or_new() -> Self {
-        if let Ok(data) = std::fs::read_to_string(GENOME_INDEX) {
-            if let Ok(mut vault) = serde_json::from_str::<GenomeVault>(&data) {
-                vault.version = 5;
-                for entry in &mut vault.entries {
-                    if entry.branch_label.is_empty() {
-                        entry.branch_label = branch_label(entry.seed);
-                    }
+        Self::load_or_new_in(Path::new(DEFAULT_SAVE_ROOT))
+    }
+
+    /// Load from (or create in) an arbitrary save root.
+    pub fn load_or_new_in(root: &Path) -> Self {
+        let index_path = root.join(GENOME_SUBDIR).join(INDEX_FILE);
+        if let Some(mut vault) = read_json_or_quarantine::<GenomeVault>(&index_path) {
+            vault.version = 5;
+            vault.root = root.to_path_buf();
+            for entry in &mut vault.entries {
+                if entry.branch_label.is_empty() {
+                    entry.branch_label = branch_label(entry.seed);
                 }
-                return vault;
             }
+            return vault;
         }
 
         let now = unix_now();
@@ -124,12 +135,23 @@ impl GenomeVault {
             updated_at_unix: now,
             total_saved: 0,
             entries: Vec::new(),
+            root: root.to_path_buf(),
         }
     }
 
-    pub fn save_snapshot(&mut self, snapshot: &GenomeSnapshot) -> Result<String> {
-        fs::create_dir_all(GENOME_DIR)?;
+    pub fn dir(&self) -> PathBuf {
+        self.root.join(GENOME_SUBDIR)
+    }
 
+    pub fn index_path(&self) -> PathBuf {
+        self.dir().join(INDEX_FILE)
+    }
+
+    fn snapshot_path(&self, id: &str) -> PathBuf {
+        self.dir().join(format!("{}.json", sanitize_id(id)))
+    }
+
+    pub fn save_snapshot(&mut self, snapshot: &GenomeSnapshot) -> Result<String> {
         let id = if snapshot.genome_id.is_empty() {
             genome_id(
                 snapshot.seed,
@@ -138,7 +160,7 @@ impl GenomeVault {
                 &snapshot.reason,
             )
         } else {
-            snapshot.genome_id.clone()
+            sanitize_id(&snapshot.genome_id)
         };
 
         let mut snapshot = snapshot.clone();
@@ -150,10 +172,8 @@ impl GenomeVault {
             snapshot.branch_label = branch_label(snapshot.seed);
         }
 
-        let path = format!("{}/{}.json", GENOME_DIR, id);
         let json = serde_json::to_string_pretty(&snapshot)?;
-        let mut file = File::create(&path)?;
-        file.write_all(json.as_bytes())?;
+        write_atomic(&self.snapshot_path(&id), json.as_bytes())?;
 
         for parent_id in [snapshot.parent_id.as_ref(), snapshot.co_parent_id.as_ref()]
             .into_iter()
@@ -208,7 +228,14 @@ impl GenomeVault {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        self.entries.truncate(MAX_GENOMES);
+        // Prune the lowest-scoring genomes and delete their body files so the
+        // vault directory does not grow without bound.
+        if self.entries.len() > MAX_GENOMES {
+            let pruned: Vec<GenomeIndexEntry> = self.entries.split_off(MAX_GENOMES);
+            for entry in pruned {
+                let _ = fs::remove_file(self.snapshot_path(&entry.id));
+            }
+        }
         self.total_saved += 1;
         self.updated_at_unix = unix_now();
         self.save()?;
@@ -386,8 +413,7 @@ impl GenomeVault {
         entry.times_loaded = entry.times_loaded.saturating_add(1);
         let id = entry.id.clone();
 
-        let path = format!("{}/{}.json", GENOME_DIR, id);
-        let data = std::fs::read_to_string(path)?;
+        let data = fs::read_to_string(self.snapshot_path(&id))?;
         let mut snapshot = serde_json::from_str::<GenomeSnapshot>(&data)?;
         snapshot.version = snapshot.version.max(5);
 
@@ -405,14 +431,8 @@ impl GenomeVault {
     }
 
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = Path::new(GENOME_INDEX).parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         let json = serde_json::to_string_pretty(self)?;
-        let mut file = File::create(GENOME_INDEX)?;
-        file.write_all(json.as_bytes())?;
-        Ok(())
+        write_atomic(&self.index_path(), json.as_bytes())
     }
 
     pub fn status(&self) -> String {
@@ -466,12 +486,23 @@ fn breed_snapshots(
     let mut rng = StdRng::seed_from_u64(seed);
     let strength = rng.gen_range(0.018..0.095);
 
-    let channels = parent_a.channels.max(parent_b.channels).clamp(3, 6);
-    let base_rules = ((parent_a.base_rules + parent_b.base_rules) / 2).clamp(4, 12);
-    let kernel_radius = ((parent_a.kernel_radius + parent_b.kernel_radius) / 2).clamp(4, 7);
+    // Bounds follow the live world so hybrids are not silently squashed into
+    // a smaller channel space than their parents (the world runs 13 channels).
+    let channels = parent_a
+        .channels
+        .max(parent_b.channels)
+        .clamp(MIN_CHANNELS, MAX_CHANNELS);
+    let base_rules = ((parent_a.base_rules + parent_b.base_rules) / 2).clamp(MIN_RULES, MAX_RULES);
+    let kernel_radius =
+        ((parent_a.kernel_radius + parent_b.kernel_radius) / 2).clamp(MIN_RADIUS, MAX_RADIUS);
 
     let mut rules = Vec::new();
-    let max_rules = parent_a.rules.len().max(parent_b.rules.len()).clamp(4, 24);
+    // Each world has `base_rules + channels` rules (one self-rule per channel).
+    let max_rules = parent_a
+        .rules
+        .len()
+        .max(parent_b.rules.len())
+        .clamp(MIN_RULES, MAX_RULES + MAX_CHANNELS);
 
     for i in 0..max_rules {
         let source = match (parent_a.rules.get(i), parent_b.rules.get(i)) {
@@ -628,8 +659,9 @@ fn mutate_rules(snapshot: &mut GenomeSnapshot, rng: &mut StdRng, strength: f32) 
         let template = snapshot.rules[rng.gen_range(0..snapshot.rules.len())].clone();
 
         let mut new_rule = template;
-        new_rule.from = rng.gen_range(0..snapshot.channels);
-        new_rule.to = rng.gen_range(0..snapshot.channels);
+        let channels = snapshot.channels.max(1);
+        new_rule.from = rng.gen_range(0..channels);
+        new_rule.to = rng.gen_range(0..channels);
         new_rule.mu = (new_rule.mu + rng.gen_range(-strength..strength)).clamp(0.08, 0.55);
         new_rule.sigma =
             (new_rule.sigma + rng.gen_range(-strength..strength) * 0.35).clamp(0.012, 0.140);
@@ -640,10 +672,47 @@ fn mutate_rules(snapshot: &mut GenomeSnapshot, rng: &mut StdRng, strength: f32) 
     }
 }
 
-fn normalize_taps(taps: &mut [KernelTapGenome]) {
-    let total = taps.iter().map(|tap| tap.weight).sum::<f32>().max(0.0001);
+/// Normalize tap weights so they are finite, non-negative and sum to 1.
+/// Degenerate inputs (all zero, negative or non-finite) fall back to uniform
+/// weights instead of producing an all-zero kernel.
+pub(crate) fn normalize_taps(taps: &mut [KernelTapGenome]) {
+    if taps.is_empty() {
+        return;
+    }
+    for tap in taps.iter_mut() {
+        if !tap.weight.is_finite() || tap.weight < 0.0 {
+            tap.weight = 0.0;
+        }
+    }
+    let total = taps.iter().map(|tap| tap.weight).sum::<f32>();
+    if total <= 1e-6 || !total.is_finite() {
+        let uniform = 1.0 / taps.len() as f32;
+        for tap in taps {
+            tap.weight = uniform;
+        }
+        return;
+    }
     for tap in taps {
         tap.weight /= total;
+    }
+}
+
+/// Make an id safe to use as a file name (no path separators or `..`).
+fn sanitize_id(id: &str) -> String {
+    let clean: String = id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "genome".to_string()
+    } else {
+        clean
     }
 }
 
@@ -711,4 +780,401 @@ fn genome_id(seed: u64, tick: u64, count: u64, reason: &str) -> String {
         seed & 0xffff,
         tick
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chronicle::test_support::TempDir;
+
+    fn taps(weights: &[f32]) -> Vec<KernelTapGenome> {
+        weights
+            .iter()
+            .enumerate()
+            .map(|(i, &weight)| KernelTapGenome {
+                dx: i as i32 - 1,
+                dy: 1 - i as i32,
+                weight,
+            })
+            .collect()
+    }
+
+    fn sample_snapshot(seed: u64, channels: usize, motion: f32) -> GenomeSnapshot {
+        let rules = (0..(channels + 6))
+            .map(|i| RuleGenome {
+                from: i % channels,
+                to: (i * 7 + 3) % channels,
+                mu: 0.12 + 0.02 * (i % 10) as f32,
+                sigma: 0.02 + 0.005 * (i % 5) as f32,
+                weight: if i % 2 == 0 { 0.4 } else { -0.3 },
+                taps: taps(&[0.2, 0.3, 0.5]),
+            })
+            .collect::<Vec<_>>();
+        GenomeSnapshot {
+            version: 5,
+            genome_id: String::new(),
+            parent_id: None,
+            co_parent_id: None,
+            generation: 0,
+            branch_label: String::new(),
+            mutation_strength: 0.0,
+            seed,
+            saved_at_unix: 0,
+            reason: "test".into(),
+            tick: 42,
+            field_w: 48,
+            field_h: 32,
+            channels,
+            base_rules: 6,
+            kernel_radius: 5,
+            motion_score: motion,
+            entropy_score: 0.3,
+            mass: 0.1,
+            rules,
+            cells: vec![0.25; 4 * 4 * channels],
+        }
+    }
+
+    fn assert_valid(g: &GenomeSnapshot) {
+        assert!(g.channels >= 1);
+        assert!(!g.rules.is_empty(), "genome has no rules");
+        for (i, r) in g.rules.iter().enumerate() {
+            assert!(
+                r.from < g.channels,
+                "rule {i}: from {} >= {}",
+                r.from,
+                g.channels
+            );
+            assert!(r.to < g.channels, "rule {i}: to {} >= {}", r.to, g.channels);
+            assert!(
+                r.mu.is_finite() && (0.08..=0.55).contains(&r.mu),
+                "mu {}",
+                r.mu
+            );
+            assert!(
+                r.sigma.is_finite() && (0.012..=0.140).contains(&r.sigma),
+                "sigma {}",
+                r.sigma
+            );
+            assert!(
+                r.weight.is_finite() && (-0.85..=0.85).contains(&r.weight),
+                "weight {}",
+                r.weight
+            );
+            if !r.taps.is_empty() {
+                let sum: f32 = r.taps.iter().map(|t| t.weight).sum();
+                assert!((sum - 1.0).abs() < 1e-4, "rule {i}: taps sum to {sum}");
+                assert!(r
+                    .taps
+                    .iter()
+                    .all(|t| t.weight.is_finite() && t.weight >= 0.0));
+            }
+        }
+        assert!(g
+            .cells
+            .iter()
+            .all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+    }
+
+    #[test]
+    fn snapshot_serde_round_trip() {
+        let mut snap = sample_snapshot(0xABCD, 13, 0.05);
+        snap.genome_id = "genome-x".into();
+        snap.parent_id = Some("p".into());
+        snap.co_parent_id = Some("q".into());
+        snap.generation = 7;
+        let json = serde_json::to_string(&snap).unwrap();
+        let back: GenomeSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        assert_eq!(back.generation, 7);
+        assert_eq!(back.co_parent_id.as_deref(), Some("q"));
+    }
+
+    #[test]
+    fn old_snapshot_json_without_default_fields_still_loads() {
+        // A v3-era snapshot: no lineage fields, no cells.
+        let old = r#"{
+            "version": 3, "seed": 99, "saved_at_unix": 1, "reason": "auto",
+            "tick": 10, "field_w": 132, "field_h": 72, "channels": 4,
+            "base_rules": 6, "kernel_radius": 5, "motion_score": 0.1,
+            "entropy_score": 0.2, "mass": 0.3,
+            "rules": [{"from": 0, "to": 1, "mu": 0.2, "sigma": 0.05,
+                       "weight": 0.3, "taps": [{"dx": 1, "dy": 0, "weight": 1.0}]}]
+        }"#;
+        let snap: GenomeSnapshot = serde_json::from_str(old).unwrap();
+        assert_eq!(snap.genome_id, "");
+        assert_eq!(snap.parent_id, None);
+        assert_eq!(snap.generation, 0);
+        assert!(snap.cells.is_empty());
+
+        let old_index = r#"{
+            "version": 2, "created_at_unix": 1, "updated_at_unix": 2, "total_saved": 1,
+            "entries": [{"id": "g1", "seed": 5, "saved_at_unix": 1, "reason": "auto",
+                         "channels": 4, "rules": 6, "kernel_radius": 5,
+                         "motion_score": 0.1, "entropy_score": 0.2, "mass": 0.3}]
+        }"#;
+        let tmp = TempDir::new("old-index");
+        fs::create_dir_all(tmp.0.join("genomes")).unwrap();
+        fs::write(tmp.0.join("genomes/index.json"), old_index).unwrap();
+        let vault = GenomeVault::load_or_new_in(&tmp.0);
+        assert_eq!(vault.version, 5);
+        assert_eq!(vault.entries.len(), 1);
+        assert_eq!(vault.entries[0].branch_label, branch_label(5));
+        assert!(!vault.entries[0].has_body_snapshot);
+    }
+
+    #[test]
+    fn normalize_taps_guarantees() {
+        let mut t = taps(&[1.0, 3.0]);
+        normalize_taps(&mut t);
+        assert!((t[0].weight - 0.25).abs() < 1e-6 && (t[1].weight - 0.75).abs() < 1e-6);
+
+        // Degenerate: all zero / negative / NaN -> uniform, never all-zero.
+        for bad in [
+            [0.0, 0.0, 0.0],
+            [-1.0, -2.0, 0.0],
+            [f32::NAN, 0.0, f32::INFINITY],
+        ] {
+            let mut t = taps(&bad);
+            normalize_taps(&mut t);
+            let sum: f32 = t.iter().map(|t| t.weight).sum();
+            assert!((sum - 1.0).abs() < 1e-5, "{bad:?} -> {sum}");
+        }
+
+        let mut empty: Vec<KernelTapGenome> = Vec::new();
+        normalize_taps(&mut empty);
+    }
+
+    #[test]
+    fn mutate_rules_keeps_genome_valid() {
+        for seed in 0..200u64 {
+            let mut g = sample_snapshot(seed, 13, 0.0);
+            let mut rng = StdRng::seed_from_u64(seed);
+            for _ in 0..5 {
+                mutate_rules(&mut g, &mut rng, 0.085);
+            }
+            assert_valid(&g);
+        }
+    }
+
+    #[test]
+    fn mutate_rules_survives_zero_channels() {
+        let mut g = sample_snapshot(1, 3, 0.0);
+        g.channels = 0;
+        let mut rng = StdRng::seed_from_u64(1);
+        for _ in 0..50 {
+            mutate_rules(&mut g, &mut rng, 0.2);
+        }
+    }
+
+    #[test]
+    fn mutated_current_sets_lineage() {
+        let tmp = TempDir::new("mut-current");
+        let mut vault = GenomeVault::load_or_new_in(&tmp.0);
+        let mut parent = sample_snapshot(11, 13, 0.1);
+        parent.genome_id = "genome-parent".into();
+        parent.generation = 3;
+        let child = vault.mutated_current_snapshot(&parent).unwrap();
+        assert_eq!(child.parent_id.as_deref(), Some("genome-parent"));
+        assert_eq!(child.co_parent_id, None);
+        assert_eq!(child.generation, 4);
+        assert_eq!(child.tick, 0);
+        assert!(child.cells.is_empty());
+        assert_ne!(child.genome_id, parent.genome_id);
+        assert_valid(&child);
+    }
+
+    #[test]
+    fn breeding_preserves_world_channel_space_and_lineage() {
+        for i in 0..50u64 {
+            let mut a = sample_snapshot(100 + i, 13, 0.1);
+            let mut b = sample_snapshot(200 + i, 13, 0.2);
+            a.generation = 2;
+            b.generation = 5;
+            let child = breed_snapshots("ga", &a, "gb", &b, i, i % 2 == 0);
+            assert_eq!(child.parent_id.as_deref(), Some("ga"));
+            assert_eq!(child.co_parent_id.as_deref(), Some("gb"));
+            assert_eq!(child.generation, 6);
+            assert!(child.branch_label.ends_with("Hybrid"));
+            // Regression: breeding used to clamp to 3..=6 channels, collapsing
+            // a 13-channel world's rules onto channels 0..=5.
+            assert_eq!(child.channels, 13);
+            assert!(child.rules.iter().any(|r| r.from > 5 || r.to > 5));
+            assert_valid(&child);
+        }
+    }
+
+    #[test]
+    fn vault_save_load_best_and_breed() {
+        let tmp = TempDir::new("vault");
+        let mut vault = GenomeVault::load_or_new_in(&tmp.0);
+        assert!(vault.load_best_snapshot().unwrap().is_none());
+        assert!(vault.breed_best_two().unwrap().is_none());
+
+        let mut ids = Vec::new();
+        for (seed, motion) in [(1u64, 0.1f32), (2, 0.9), (3, 0.4)] {
+            ids.push(
+                vault
+                    .save_snapshot(&sample_snapshot(seed, 13, motion))
+                    .unwrap(),
+            );
+        }
+        assert!(tmp.0.join("genomes/index.json").exists());
+        // No temp files left behind by atomic writes.
+        let leftovers = fs::read_dir(tmp.0.join("genomes"))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+
+        let (best_id, best) = vault.load_best_snapshot().unwrap().unwrap();
+        assert_eq!(best_id, ids[1]);
+        assert_eq!(best.seed, 2);
+        assert_eq!(best.genome_id, ids[1]);
+
+        // Reload from disk: same entries, same order.
+        let reloaded = GenomeVault::load_or_new_in(&tmp.0);
+        assert_eq!(reloaded.entries.len(), 3);
+        assert_eq!(reloaded.entries[0].id, ids[1]);
+        assert_eq!(reloaded.root, tmp.0);
+
+        let (a, b, child) = vault.breed_best_two().unwrap().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(child.parent_id.as_deref(), Some(a.as_str()));
+        assert_eq!(child.co_parent_id.as_deref(), Some(b.as_str()));
+        assert_valid(&child);
+
+        let (_, mutant) = vault.mutated_best_snapshot().unwrap().unwrap();
+        assert!(mutant.parent_id.is_some());
+        assert_valid(&mutant);
+
+        // Saving a child bumps the parents' children_count.
+        let child_id = vault.save_snapshot(&child).unwrap();
+        assert!(vault.entries.iter().any(|e| e.id == child_id));
+        let parent = vault.entries.iter().find(|e| e.id == a).unwrap();
+        assert_eq!(parent.children_count, 1);
+    }
+
+    #[test]
+    fn vault_prune_respects_max_and_deletes_files() {
+        let tmp = TempDir::new("prune");
+        let mut vault = GenomeVault::load_or_new_in(&tmp.0);
+        let mut snap = sample_snapshot(1, 3, 0.0);
+        snap.cells.clear(); // keep files tiny
+        snap.rules.truncate(2);
+
+        // Seed one real entry, then fill the vault to capacity cheaply.
+        snap.seed = 0;
+        snap.motion_score = 0.0;
+        let first = vault.save_snapshot(&snap).unwrap();
+        let template = vault.entries[0].clone();
+        fs::create_dir_all(vault.dir()).unwrap();
+        for i in 1..MAX_GENOMES {
+            let mut e = template.clone();
+            e.id = format!("genome-filler-{i}");
+            e.seed = i as u64;
+            e.motion_score = 0.5 + i as f32 * 0.001;
+            fs::write(vault.snapshot_path(&e.id), "{}").unwrap();
+            vault.entries.push(e);
+        }
+        assert_eq!(vault.entries.len(), MAX_GENOMES);
+
+        // Each further save must evict exactly the lowest-scoring genome.
+        for i in 0..4 {
+            snap.seed = 10_000 + i;
+            snap.motion_score = 0.9;
+            vault.save_snapshot(&snap).unwrap();
+            assert_eq!(vault.entries.len(), MAX_GENOMES);
+        }
+        assert!(vault.entries.iter().all(|e| e.id != first), "worst kept");
+        assert!(!vault.snapshot_path(&first).exists(), "pruned file kept");
+        let files = fs::read_dir(vault.dir())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != "index.json")
+            .count();
+        assert_eq!(files, MAX_GENOMES, "pruned genome files should be deleted");
+        assert!(vault
+            .entries
+            .windows(2)
+            .all(|w| score_entry(&w[0]) >= score_entry(&w[1])));
+        assert_eq!(
+            GenomeVault::load_or_new_in(&tmp.0).entries.len(),
+            MAX_GENOMES
+        );
+    }
+
+    #[test]
+    fn corrupt_index_is_quarantined_not_lost() {
+        let tmp = TempDir::new("corrupt");
+        fs::create_dir_all(tmp.0.join("genomes")).unwrap();
+        fs::write(tmp.0.join("genomes/index.json"), "{ not json").unwrap();
+        let vault = GenomeVault::load_or_new_in(&tmp.0);
+        assert!(vault.entries.is_empty());
+        let quarantined = fs::read_dir(tmp.0.join("genomes")).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt-")
+        });
+        assert!(quarantined);
+    }
+
+    #[test]
+    fn hostile_genome_id_cannot_escape_vault_dir() {
+        let tmp = TempDir::new("escape");
+        let mut vault = GenomeVault::load_or_new_in(&tmp.0);
+        let mut snap = sample_snapshot(1, 3, 0.0);
+        snap.genome_id = "../../evil".into();
+        let id = vault.save_snapshot(&snap).unwrap();
+        assert!(!id.contains('/') && !id.contains(".."));
+        assert!(vault.dir().join(format!("{id}.json")).exists());
+    }
+
+    #[test]
+    fn ids_and_labels_are_deterministic() {
+        assert_eq!(
+            genome_id(0x1234_5678, 9, 3, "Manual Save!"),
+            "genome-manual-save-003-5678-t9"
+        );
+        assert_eq!(branch_label(3), "Orbium");
+        assert_eq!(branch_label(3 + 16), "Orbium");
+        let a = sample_snapshot(3, 3, 0.0);
+        let b = sample_snapshot(4, 3, 0.0);
+        assert_eq!(hybrid_branch_label(&a, &b), "Orbium-Manta Hybrid");
+        assert_eq!(hybrid_branch_label(&a, &a), "Orbium Hybrid");
+    }
+
+    #[test]
+    fn score_entry_rewards_performance_and_penalizes_overuse() {
+        let mut e = GenomeIndexEntry {
+            id: "x".into(),
+            seed: 0,
+            saved_at_unix: 0,
+            reason: String::new(),
+            channels: 13,
+            rules: 4,
+            kernel_radius: 5,
+            motion_score: 0.5,
+            entropy_score: 0.5,
+            mass: 0.5,
+            has_body_snapshot: false,
+            parent_id: None,
+            co_parent_id: None,
+            generation: 0,
+            branch_label: String::new(),
+            mutation_strength: 0.0,
+            children_count: 0,
+            times_loaded: 0,
+        };
+        let base = score_entry(&e);
+        assert!((base - 0.45).abs() < 1e-5);
+        e.times_loaded = 10;
+        assert!(score_entry(&e) < base);
+    }
 }
