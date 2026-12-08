@@ -24,3 +24,10 @@ bytemuck = { version = "1", features = ["derive"], optional = true }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The simulation is numerically heavy; keep debug builds and tests usable.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
