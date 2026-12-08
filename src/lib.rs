@@ -4,6 +4,7 @@
 //! and driven headlessly; the `primordia` binary layers the terminal UI on top.
 
 pub mod bestiary;
+pub mod census;
 pub mod chronicle;
 pub mod classic_lenia;
 pub mod cli;
