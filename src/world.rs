@@ -461,6 +461,135 @@ impl World {
         let channels = self.channels;
         let tick = self.tick;
         let seed = self.seed;
+
+        // Halo width: the largest tap reach (at least 1 for the laplacian).
+        let r = self
+            .rules
+            .iter()
+            .flat_map(|rule| rule.taps.iter())
+            .map(|tap| tap.dx.abs().max(tap.dy.abs()))
+            .max()
+            .unwrap_or(0)
+            .max(1) as usize;
+        let pw = w + 2 * r;
+        let ph = h + 2 * r;
+        let plane = pw * ph;
+
+        // Channel-planar, periodically padded copy of the field: inner loops
+        // become branch-free contiguous slices.
+        let mut padded = vec![0.0_f32; plane * channels];
+        {
+            let cells = &self.cells;
+            padded
+                .par_chunks_mut(plane)
+                .enumerate()
+                .for_each(|(c, dst)| {
+                    for py in 0..ph {
+                        let sy = wrap_dim(py as i32 - r as i32, h);
+                        let src_row = &cells[sy * w * channels..(sy + 1) * w * channels];
+                        let dst_row = &mut dst[py * pw..(py + 1) * pw];
+                        for (px, d) in dst_row.iter_mut().enumerate() {
+                            let sx = wrap_dim(px as i32 - r as i32, w);
+                            *d = src_row[sx * channels + c];
+                        }
+                    }
+                });
+        }
+
+        // Per-rule flattened tap offsets relative to the padded row origin.
+        let prepared: Vec<PreparedRule> = self
+            .rules
+            .iter()
+            .map(|rule| PreparedRule {
+                from: rule.from,
+                to: rule.to,
+                mu: rule.mu,
+                sigma: rule.sigma,
+                weight: rule.weight,
+                taps: rule
+                    .taps
+                    .iter()
+                    .map(|tap| {
+                        let off = (r as isize + tap.dy as isize) * pw as isize
+                            + (r as isize + tap.dx as isize);
+                        (off as usize, tap.weight)
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let padded = &padded;
+        let prepared = &prepared;
+
+        self.next
+            .par_chunks_mut(w * channels)
+            .enumerate()
+            .for_each_init(
+                || (vec![0.0_f32; w], vec![0.0_f32; w * channels]),
+                |(conv, delta), (y, out_row)| {
+                    delta.fill(0.0);
+                    let row_base = y * pw;
+
+                    for rule in prepared {
+                        let src = &padded[rule.from * plane..(rule.from + 1) * plane];
+                        conv.fill(0.0);
+                        for &(off, weight) in &rule.taps {
+                            let s = &src[row_base + off..row_base + off + w];
+                            for (acc, v) in conv.iter_mut().zip(s) {
+                                *acc += v * weight;
+                            }
+                        }
+                        let d = &mut delta[rule.to * w..(rule.to + 1) * w];
+                        for (dv, cv) in d.iter_mut().zip(conv.iter()) {
+                            *dv += (bell(*cv, rule.mu, rule.sigma) * 2.0 - 1.0) * rule.weight;
+                        }
+                    }
+
+                    for c in 0..channels {
+                        let src = &padded[c * plane..(c + 1) * plane];
+                        let mid = (y + r) * pw + r;
+                        let row = &src[mid..mid + w];
+                        let up = &src[mid - pw..mid - pw + w];
+                        let down = &src[mid + pw..mid + pw + w];
+                        let left = &src[mid - 1..mid - 1 + w];
+                        let right = &src[mid + 1..mid + 1 + w];
+                        let d = &delta[c * w..(c + 1) * w];
+                        for x in 0..w {
+                            let old = row[x];
+                            let mut lap = 0.0;
+                            lap += up[x];
+                            lap += down[x];
+                            lap += left[x];
+                            lap += right[x];
+                            lap -= old * 4.0;
+
+                            let pressure = old * old * 0.060;
+                            let noise = deterministic_noise(seed, tick, x, y, c) * 0.0007;
+
+                            out_row[x * channels + c] =
+                                (old + DT * d[x] + lap * 0.007 + noise - pressure).clamp(0.0, 1.0);
+                        }
+                    }
+                },
+            );
+
+        std::mem::swap(&mut self.cells, &mut self.next);
+        self.update_motion_memory();
+        self.tick += 1;
+
+        if self.tick.is_multiple_of(2400) && !self.field_is_zero() {
+            self.seed_life();
+        }
+    }
+
+    /// Original per-cell implementation, kept as a correctness oracle.
+    #[cfg(test)]
+    fn step_reference(&mut self) {
+        let w = self.w;
+        let h = self.h;
+        let channels = self.channels;
+        let tick = self.tick;
+        let seed = self.seed;
         let rules = &self.rules;
         let cells = &self.cells;
 
@@ -510,10 +639,10 @@ impl World {
             });
 
         std::mem::swap(&mut self.cells, &mut self.next);
-        self.update_motion_memory();
+        self.update_motion_memory_reference();
         self.tick += 1;
 
-        if self.tick % 2400 == 0 && !self.field_is_zero() {
+        if self.tick.is_multiple_of(2400) && !self.field_is_zero() {
             self.seed_life();
         }
     }
@@ -552,33 +681,21 @@ impl World {
     }
 
     pub fn channel_mass(&self, c: usize) -> f32 {
-        let mut total = 0.0;
-        for y in 0..self.h {
-            for x in 0..self.w {
-                total += self.cells[self.idx(x, y, c)];
-            }
-        }
+        let total: f32 = self
+            .cells
+            .iter()
+            .skip(c)
+            .step_by(self.channels)
+            .take(self.w * self.h)
+            .fold(0.0, |acc, v| acc + v);
         total / (self.w * self.h) as f32
     }
 
     pub fn visible_cells(&self) -> usize {
-        let mut visible = 0usize;
-
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let mut strongest = 0.0f32;
-
-                for c in 0..self.channels {
-                    strongest = strongest.max(self.cells[self.idx(x, y, c)]);
-                }
-
-                if strongest >= 0.008 {
-                    visible += 1;
-                }
-            }
-        }
-
-        visible
+        self.cells
+            .chunks_exact(self.channels)
+            .filter(|cell| cell.iter().fold(0.0f32, |m, v| m.max(*v)) >= 0.008)
+            .count()
     }
 
     pub fn center_of_mass(&self) -> (f32, f32, f32) {
@@ -586,12 +703,9 @@ impl World {
         let mut sx = 0.0;
         let mut sy = 0.0;
 
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let mut cell_mass = 0.0;
-                for c in 0..self.channels {
-                    cell_mass += self.cells[self.idx(x, y, c)];
-                }
+        for (y, row) in self.cells.chunks_exact(self.w * self.channels).enumerate() {
+            for (x, cell) in row.chunks_exact(self.channels).enumerate() {
+                let cell_mass: f32 = cell.iter().fold(0.0, |acc, v| acc + v);
 
                 total += cell_mass;
                 sx += x as f32 * cell_mass;
@@ -623,6 +737,70 @@ impl World {
     }
 
     pub fn update_motion_memory(&mut self) {
+        // Single fused pass: zero test, center of mass and entropy counts.
+        let w = self.w;
+        let channels = self.channels;
+        let mut any_nonzero = false;
+        let mut total = 0.0f32;
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut active = 0usize;
+        let mut saturated = 0usize;
+        let mut dead = 0usize;
+
+        for (y, row) in self.cells.chunks_exact(w * channels).enumerate() {
+            for (x, cell) in row.chunks_exact(channels).enumerate() {
+                let mut cell_mass = 0.0f32;
+                for &v in cell {
+                    cell_mass += v;
+                    any_nonzero |= v != 0.0;
+                    active += (v > 0.03) as usize;
+                    saturated += (v > 0.82) as usize;
+                    dead += (v < 0.01) as usize;
+                }
+                total += cell_mass;
+                sx += x as f32 * cell_mass;
+                sy += y as f32 * cell_mass;
+            }
+        }
+
+        let (cx, cy) = if total <= 0.0001 {
+            (self.w as f32 * 0.5, self.h as f32 * 0.5)
+        } else {
+            (sx / total, sy / total)
+        };
+
+        if !any_nonzero {
+            self.motion_score = 0.0;
+            self.entropy_score = 0.0;
+            self.last_center_x = cx;
+            self.last_center_y = cy;
+            return;
+        }
+
+        let dx = (cx - self.last_center_x).abs();
+        let dy = (cy - self.last_center_y).abs();
+        let raw_motion = ((dx * dx + dy * dy).sqrt() / self.w.max(self.h) as f32) * 20.0;
+
+        self.motion_score = self.motion_score * 0.985 + raw_motion.clamp(0.0, 1.0) * 0.015;
+        self.last_center_x = cx;
+        self.last_center_y = cy;
+
+        let len = self.cells.len().max(1) as f32;
+        let active_ratio = active as f32 / len;
+        let saturated_ratio = saturated as f32 / len;
+        let dead_ratio = dead as f32 / len;
+
+        let lively = (active_ratio * 2.2).clamp(0.0, 1.0);
+        let not_saturated = (1.0 - saturated_ratio * 4.0).clamp(0.0, 1.0);
+        let not_dead = (1.0 - dead_ratio * 0.85).clamp(0.0, 1.0);
+
+        let raw_entropy = (lively * 0.45 + not_saturated * 0.35 + not_dead * 0.20).clamp(0.0, 1.0);
+        self.entropy_score = self.entropy_score * 0.985 + raw_entropy * 0.015;
+    }
+
+    #[cfg(test)]
+    fn update_motion_memory_reference(&mut self) {
         if self.field_is_zero() {
             self.motion_score = 0.0;
             self.entropy_score = 0.0;
@@ -1005,6 +1183,16 @@ impl World {
     }
 }
 
+struct PreparedRule {
+    from: usize,
+    to: usize,
+    mu: f32,
+    sigma: f32,
+    weight: f32,
+    /// (flattened offset into the padded plane, weight)
+    taps: Vec<(usize, f32)>,
+}
+
 pub fn wrap_dim(v: i32, max: usize) -> usize {
     v.rem_euclid(max as i32) as usize
 }
@@ -1032,4 +1220,115 @@ pub fn blend(a: f32, b: f32, amount: f32) -> f32 {
 
 pub fn bell(x: f32, mu: f32, sigma: f32) -> f32 {
     (-((x - mu).powi(2)) / (2.0 * sigma * sigma)).exp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
+    }
+
+    fn check_matches_reference(seed: u64, w: usize, h: usize, ticks: usize) {
+        let mut fast = World::from_seed(seed, w, h, None);
+        let mut slow = World::from_seed(seed, w, h, None);
+        for t in 0..ticks {
+            fast.step();
+            slow.step_reference();
+            let err = max_abs_diff(&fast.cells, &slow.cells);
+            assert!(
+                err <= 1e-5,
+                "seed {seed} {w}x{h} tick {t}: max abs err {err}"
+            );
+            // Resync so float drift cannot compound over ticks.
+            fast.cells.copy_from_slice(&slow.cells);
+            assert_eq!(fast.tick, slow.tick);
+            assert!((fast.motion_score - slow.motion_score).abs() <= 1e-5);
+            assert!((fast.entropy_score - slow.entropy_score).abs() <= 1e-5);
+            fast.motion_score = slow.motion_score;
+            fast.entropy_score = slow.entropy_score;
+            fast.last_center_x = slow.last_center_x;
+            fast.last_center_y = slow.last_center_y;
+        }
+    }
+
+    #[test]
+    fn optimized_step_matches_reference_odd_size() {
+        for seed in [1u64, 42, 0xDEAD_BEEF] {
+            check_matches_reference(seed, 37, 23, 20);
+        }
+    }
+
+    #[test]
+    fn optimized_step_matches_reference_default_size() {
+        check_matches_reference(42, 132, 72, 20);
+        check_matches_reference(7, 132, 72, 20);
+    }
+
+    #[test]
+    fn optimized_step_matches_reference_minimum_size() {
+        // Smallest allowed field (24x12) with radius up to 8: halo wraps heavily.
+        check_matches_reference(3, 24, 12, 20);
+    }
+
+    #[test]
+    fn step_is_deterministic() {
+        let mut a = World::from_seed(99, 61, 29, None);
+        let mut b = World::from_seed(99, 61, 29, None);
+        for _ in 0..25 {
+            a.step();
+            b.step();
+        }
+        assert_eq!(a.cells, b.cells);
+        assert_eq!(a.motion_score, b.motion_score);
+        assert_eq!(a.entropy_score, b.entropy_score);
+    }
+
+    #[test]
+    fn stats_match_naive() {
+        let mut world = World::from_seed(5, 45, 31, None);
+        for _ in 0..5 {
+            world.step();
+        }
+        for c in 0..world.channels {
+            let mut total = 0.0;
+            for y in 0..world.h {
+                for x in 0..world.w {
+                    total += world.cells[world.idx(x, y, c)];
+                }
+            }
+            let naive = total / (world.w * world.h) as f32;
+            assert!((world.channel_mass(c) - naive).abs() <= 1e-6);
+        }
+        let mut visible = 0;
+        for y in 0..world.h {
+            for x in 0..world.w {
+                let m = (0..world.channels)
+                    .map(|c| world.cells[world.idx(x, y, c)])
+                    .fold(0.0f32, f32::max);
+                if m >= 0.008 {
+                    visible += 1;
+                }
+            }
+        }
+        assert_eq!(world.visible_cells(), visible);
+    }
+
+    #[test]
+    fn zero_field_stays_consistent() {
+        let mut fast = World::from_seed(11, 40, 20, None);
+        let mut slow = World::from_seed(11, 40, 20, None);
+        fast.cells.fill(0.0);
+        slow.cells.fill(0.0);
+        fast.update_motion_memory();
+        slow.update_motion_memory_reference();
+        assert_eq!(fast.motion_score, slow.motion_score);
+        assert_eq!(fast.last_center_x, slow.last_center_x);
+        assert_eq!(fast.last_center_y, slow.last_center_y);
+    }
 }
