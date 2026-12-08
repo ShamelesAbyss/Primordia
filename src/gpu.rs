@@ -498,7 +498,6 @@ pub fn real_world_bridge_test(
 
 #[cfg(feature = "gpu")]
 #[allow(dead_code)]
-#[allow(dead_code)]
 pub fn live_step_readback(
     width: u32,
     height: u32,
@@ -512,7 +511,6 @@ pub fn live_step_readback(
 }
 
 #[cfg(not(feature = "gpu"))]
-#[allow(dead_code)]
 #[allow(dead_code)]
 pub fn live_step_readback(
     _width: u32,
