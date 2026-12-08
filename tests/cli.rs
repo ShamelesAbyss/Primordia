@@ -1,0 +1,110 @@
+//! Smoke tests for the `primordia` binary.
+
+use std::process::{Command, Output};
+
+fn primordia(args: &[&str]) -> Output {
+    // Run in a scratch dir so nothing can touch the developer's saves/.
+    let dir = std::env::temp_dir().join(format!("primordia-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_primordia"))
+        .args(args)
+        .current_dir(&dir)
+        .output()
+        .expect("failed to spawn primordia")
+}
+
+#[test]
+fn headless_json_report() {
+    let out = primordia(&[
+        "--headless",
+        "--seed",
+        "7",
+        "--ticks",
+        "5",
+        "--size",
+        "32x16",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["seed"], 7);
+    assert_eq!(v["tick"], 5);
+    assert_eq!(v["width"], 32);
+    assert_eq!(v["height"], 16);
+    let channels = v["channels"].as_u64().unwrap() as usize;
+    assert_eq!(v["channel_masses"].as_array().unwrap().len(), channels);
+    for key in ["mass", "motion", "entropy", "score", "ticks_per_second"] {
+        assert!(v[key].is_number(), "{key} missing: {v}");
+    }
+}
+
+#[test]
+fn headless_is_reproducible_across_processes() {
+    let args = [
+        "--headless",
+        "--seed=0x2a",
+        "-t",
+        "8",
+        "--size=32x16",
+        "--json",
+    ];
+    let strip = |o: Output| {
+        let mut v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        v.as_object_mut().unwrap().remove("ticks_per_second");
+        v
+    };
+    assert_eq!(strip(primordia(&args)), strip(primordia(&args)));
+}
+
+#[test]
+fn headless_human_report() {
+    let out = primordia(&["--headless", "-s", "1", "-t", "2", "--size", "24x12"]);
+    assert!(out.status.success());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.starts_with("seed=0x1 tick=2 field=24x12"), "{s}");
+}
+
+#[test]
+fn help_prints_usage() {
+    for flag in ["--help", "-h"] {
+        let out = primordia(&[flag]);
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert!(s.contains("USAGE:") && s.contains("--headless"), "{s}");
+    }
+}
+
+#[test]
+fn version_matches_cargo() {
+    let out = primordia(&["--version"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        format!("primordia {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn bad_args_exit_with_code_2() {
+    for args in [
+        &["--wat"][..],
+        &["--seed", "banana"],
+        &["--size", "10x10"],
+        &["--ticks"],
+    ] {
+        let out = primordia(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?} wrote to stdout");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("error:"),
+            "{args:?}"
+        );
+    }
+}
