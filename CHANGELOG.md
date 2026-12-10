@@ -4,7 +4,28 @@ All notable changes to Primordia are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [0.2.0] - Unreleased
+## [0.3.0] - 2026-12-10
+
+### Fixed
+- **GPU mode was slower than CPU and became unstable.** The shader ran a
+  different equation, every tick did a full upload plus a blocking full
+  readback, and rule changes created a new GPU device each time. See
+  [docs/GPU.md](docs/GPU.md).
+
+### Added
+- `GpuSim`: one persistent device; cached pipeline, buffers and bind groups;
+  resident ping-pong state; up to 64 ticks per submission with one readback;
+  16x16 shared-memory tiled shader matching the CPU math (including the
+  64-bit noise hash); error, out-of-memory and device-loss capture with CPU
+  fallback; VRAM budget (`PRIMORDIA_GPU_MEM_MB`).
+- GPU detail mode (`G`): 2x/3x finer simulation grid with resampled kernels,
+  auto quality scaling and watchdog-safe step-down.
+- Automatic return to CPU when the GPU measures slower than the CPU.
+- `--gpu-diagnose`, headless `--gpu` and `--detail K`.
+- GPU/CPU parity tests, run in CI on Mesa lavapipe.
+- Release binaries are built with `--features gpu`.
+
+## [0.2.0]
 
 <!-- TODO(root): bump `version` in Cargo.toml to 0.2.0 and set the release
 date. Add entries for the UI keys (v/space/./+/-/mouse paint/t/?/p/P/T),

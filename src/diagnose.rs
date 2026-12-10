@@ -73,9 +73,18 @@ pub fn run(opts: &Options) -> bool {
 
     let mut b = World::from_seed(seed, w, h, None);
     gpu.advance(&mut b, 8); // warm-up (pipeline + allocation)
+    let c0 = gpu.gpu_counters(&b).unwrap_or_default();
     let t1 = Instant::now();
     gpu.advance(&mut b, bench_ticks);
     let gpu_tps = bench_ticks as f64 / t1.elapsed().as_secs_f64();
+    let c1 = gpu.gpu_counters(&b).unwrap_or_default();
+    println!(
+        "transfers over {} gpu ticks: {} submits, {} readbacks, {} uploads",
+        bench_ticks,
+        c1.0 - c0.0,
+        c1.1 - c0.1,
+        c1.2 - c0.2
+    );
     println!(
         "throughput ({} ticks, {}x{}): cpu {:.1} tps, gpu {:.1} tps, ratio {:.2}x",
         bench_ticks,
@@ -85,6 +94,29 @@ pub fn run(opts: &Options) -> bool {
         gpu_tps,
         gpu_tps / cpu_tps.max(1e-9)
     );
+
+    // 3. Detail mode: same universe on a finer grid (GPU only).
+    let max_k = gpu.gpu_counters(&b).map_or(1, |c| c.3);
+    let detail_ticks = (bench_ticks / 4).max(16);
+    for k in 2..=max_k.min(opts.detail.max(2)) {
+        let mut d = World::from_seed(seed, w, h, None);
+        gpu.set_detail(k);
+        gpu.advance(&mut d, 2);
+        let t = Instant::now();
+        gpu.advance(&mut d, detail_ticks);
+        let tps = detail_ticks as f64 / t.elapsed().as_secs_f64();
+        println!(
+            "detail {k}x: {}x{} sim grid, {:.1} tps ({} ticks), mass {:.4}",
+            w * k,
+            h * k,
+            tps,
+            detail_ticks,
+            d.mass()
+        );
+    }
+    gpu.set_detail(1);
+    println!("max detail on this device: {max_k}x");
+
     println!(
         "result: {}",
         if correct && gpu.is_gpu() {

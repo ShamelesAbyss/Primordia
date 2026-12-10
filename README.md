@@ -118,7 +118,8 @@ Bad arguments print an error to stderr and exit with status `2`.
 | `m` | mutate the current universe in place |
 | `n` | spawn a mutated child of the best saved genome |
 | `b` / `B` | breed the best two / a random pair of saved genomes |
-| `g` | toggle the experimental GPU backend (`--features gpu` builds) |
+| `g` | toggle CPU / GPU engine (`--features gpu` builds) |
+| `G` | GPU detail: auto / 1x / 2x / 3x finer simulation grid |
 | *TODO* | `v`, `space`, `.`, `+`/`-`, mouse paint, `t`, `?`, `p`, `P`, `T` |
 
 ## What's inside
@@ -198,14 +199,15 @@ saves/
 | feature | default | what it does |
 |---|---|---|
 | `cpu` | yes | Rayon multi-threaded CPU engine |
-| `gpu` | no | Experimental `wgpu` compute backend, toggled at runtime with `g` |
+| `gpu` | no (yes in release binaries) | `wgpu` compute backend: resident state, batched ticks, CPU-exact math, detail mode. Toggle with `g`, detail with `G` |
 
 ```sh
 cargo run --release --features gpu
-PRIMORDIA_GPU_STEP_TEST=1 cargo run --release --features gpu   # run a GPU self-test at startup
+cargo run --release --features gpu -- --gpu-diagnose   # adapter, CPU==GPU check, benchmarks
 ```
 
-Without a usable adapter, the GPU build falls back to the CPU engine.
+Without a usable adapter, or if the GPU measures slower than the CPU, the
+GPU build stays on the CPU engine. See [docs/GPU.md](docs/GPU.md).
 
 ## Performance
 

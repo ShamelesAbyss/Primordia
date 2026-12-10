@@ -140,6 +140,21 @@ impl Stepper {
         self.field = None;
     }
 
+    /// (submissions, readbacks, uploads, max detail for `world`) on the GPU.
+    #[allow(unused_variables)]
+    pub fn gpu_counters(&self, world: &World) -> Option<(u64, u64, u64, usize)> {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu
+                .as_ref()
+                .map(|g| (g.submits, g.readbacks, g.uploads, g.max_detail_for(world)))
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
+    }
+
     pub fn is_gpu(&self) -> bool {
         #[cfg(feature = "gpu")]
         {

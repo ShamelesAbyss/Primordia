@@ -39,13 +39,21 @@ jobs:
         run: cargo test --release --test perf -- --ignored --nocapture
 
   gpu-check:
-    name: check --features gpu
+    name: gpu (clippy + lavapipe parity)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: gpu
-      - name: cargo check (gpu)
-        run: cargo check --all-targets --features gpu
+      - name: cargo clippy (gpu)
+        run: cargo clippy --all-targets --features gpu -- -D warnings
+      - name: GPU parity tests (Mesa lavapipe software Vulkan)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1
+          cargo test --release --features gpu --test gpu_parity -- --nocapture
+          cargo run --release --features gpu -- --gpu-diagnose --size 48x32 --ticks 60

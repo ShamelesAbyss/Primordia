@@ -23,7 +23,9 @@ runs.
 | `bestiary` | Catalogue of notable specimens with tags (motile, polychromatic, …), rarity and promotion logic. | `Bestiary`, `BestiaryEntry` |
 | `cli` | Dependency-free argument parser. | `parse`, `Command`, `Options` |
 | `headless` | Runs a world without a terminal and reports JSON or human-readable stats. | `run`, `report`, `Report` |
-| `gpu` | Optional wgpu backend: adapter probe and a prototype compute pipeline. Compiled to a stub without `--features gpu`. | `GpuStatus`, `probe_gpu`, `RealLeniaGpuEngine` |
+| `gpu` | Optional wgpu backend: persistent device, resident ping-pong state, batched CPU-exact compute (see [GPU.md](GPU.md)). Compiled to a stub without `--features gpu`. | `GpuSim`, `probe_gpu` |
+| `detail` | GPU detail mode: refine kernels/grid by k, lift CPU edits, box-filter for display. | `DetailField`, `refine_rule` |
+| `diagnose` | `--gpu-diagnose`: adapter probe, CPU-vs-GPU parity, throughput. | `run` |
 
 <!-- TODO(root): add rows for the cosmos (physics laws), multiverse and
 Flow Lenia modules once agent/cosmos, agent/multiverse and the Flow Lenia work
@@ -130,7 +132,7 @@ The stores share these guarantees:
 | feature | default | effect |
 |---|---|---|
 | `cpu` | yes | Rayon-parallel CPU engine (always available). |
-| `gpu` | no | Pulls in `wgpu`, `pollster` and `bytemuck`, enables `probe_gpu`, and builds the prototype compute pipeline. Set `PRIMORDIA_GPU_STEP_TEST=1` to run its self-test. |
+| `gpu` | no | Pulls in `wgpu`, `pollster` and `bytemuck` and enables `GpuSim`. Run `--gpu-diagnose` to check a machine. |
 
 ## Testing and CI
 
