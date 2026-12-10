@@ -105,7 +105,12 @@ mod imp {
         seed_hi: u32,
         tick_lo: u32,
         tick_hi: u32,
+        diffusion: f32,
+        _pad: [f32; 3],
     }
+
+    /// Base diffusion coefficient of `World::step`.
+    pub const BASE_DIFFUSION: f32 = 0.007;
 
     const TILE: u32 = 16;
     const MAX_CH: usize = 16;
@@ -182,6 +187,9 @@ mod imp {
         taps_cache: Vec<GpuTapData>,
         sink: Arc<Mutex<ErrorSink>>,
         mem_budget: u64,
+        /// Laplacian coefficient (0.007 matches the CPU; detail mode
+        /// rescales it for finer grids).
+        pub diffusion: f32,
         pub uploads: u64,
         pub readbacks: u64,
         pub submits: u64,
@@ -317,10 +325,18 @@ mod imp {
                 taps_cache: Vec::new(),
                 sink,
                 mem_budget,
+                diffusion: BASE_DIFFUSION,
                 uploads: 0,
                 readbacks: 0,
                 submits: 0,
             })
+        }
+
+        /// Largest kernel reach the shader tile can hold on this device.
+        pub fn max_halo(&self) -> u32 {
+            let words = self.limits.max_compute_workgroup_storage_size / 4;
+            let tw = (words as f64).sqrt() as u32;
+            (tw.saturating_sub(TILE) / 2) / 4 * 4
         }
 
         pub fn adapter_label(&self) -> String {
@@ -582,6 +598,8 @@ mod imp {
                     seed_hi: (world.seed >> 32) as u32,
                     tick_lo: tick as u32,
                     tick_hi: (tick >> 32) as u32,
+                    diffusion: self.diffusion,
+                    _pad: [0.0; 3],
                 };
                 let at = (i * self.params_stride) as usize;
                 block[at..at + std::mem::size_of::<Params>()]
@@ -646,6 +664,55 @@ mod imp {
         /// as calling `World::step` repeatedly. Telemetry (motion/entropy) is
         /// folded once per batch. Returns the number of ticks performed.
         pub fn advance(&mut self, world: &mut World, steps: u32) -> Result<u32, String> {
+            self.advance_inner(world, steps, true)
+        }
+
+        /// Advance the display `world` by `steps` ticks, simulating on a grid
+        /// `k` times finer when `k > 1` (see [`crate::detail`]). `field` caches
+        /// the fine grid between calls.
+        pub fn advance_detailed(
+            &mut self,
+            world: &mut World,
+            field: &mut Option<crate::detail::DetailField>,
+            k: usize,
+            steps: u32,
+        ) -> Result<u32, String> {
+            if k <= 1 {
+                *field = None;
+                self.diffusion = BASE_DIFFUSION;
+                return self.advance(world, steps);
+            }
+            if field.as_ref().is_none_or(|f| f.k != k) {
+                *field = Some(crate::detail::DetailField::new(world, k));
+            }
+            let f = field.as_mut().expect("detail field");
+            f.sync_from_display(world);
+            self.diffusion = crate::detail::diffusion_for(k, BASE_DIFFUSION);
+            let done = self.advance_inner(&mut f.hi, steps, false)?;
+            f.write_display(world);
+            world.update_motion_memory_over(done);
+            Ok(done)
+        }
+
+        /// Largest detail factor whose kernels fit this device's tile memory.
+        pub fn max_detail_for(&self, world: &World) -> usize {
+            let (_, _, halo) = flatten_rules(world);
+            let reach = halo.max(1);
+            let mut k = 1;
+            while k < crate::detail::MAX_DETAIL
+                && ((reach * (k as u32 + 1)).div_ceil(4) * 4) <= self.max_halo()
+            {
+                k += 1;
+            }
+            k
+        }
+
+        fn advance_inner(
+            &mut self,
+            world: &mut World,
+            steps: u32,
+            telemetry: bool,
+        ) -> Result<u32, String> {
             self.check_health()?;
             let mut done = 0;
             while done < steps {
@@ -656,7 +723,9 @@ mod imp {
                 let n = (steps - done).min(to_boundary).min(MAX_BATCH);
                 self.run_batch(world, n, halo)?;
                 world.tick += n as u64;
-                world.update_motion_memory_over(n);
+                if telemetry {
+                    world.update_motion_memory_over(n);
+                }
                 if world.tick.is_multiple_of(2400) && !world.field_is_zero() {
                     world.seed_life();
                 }
@@ -689,7 +758,7 @@ const TILE_LEN: u32 = u32(TW * TW);
 
 struct Rule { src_ch: u32, to: u32, tap_start: u32, tap_count: u32, mu: f32, sigma: f32, weight: f32, pad: f32, }
 struct Tap { dx: i32, dy: i32, weight: f32, pad: f32, }
-struct Params { width: u32, height: u32, channels: u32, rule_count: u32, seed_lo: u32, seed_hi: u32, tick_lo: u32, tick_hi: u32, }
+struct Params { width: u32, height: u32, channels: u32, rule_count: u32, seed_lo: u32, seed_hi: u32, tick_lo: u32, tick_hi: u32, diffusion: f32, p0: f32, p1: f32, p2: f32, }
 
 @group(0) @binding(0) var<storage, read> cells: array<f32>;
 @group(0) @binding(1) var<storage, read_write> next_cells: array<f32>;
@@ -797,7 +866,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
         lap = lap - old * 4.0;
         let pressure = old * old * 0.060;
         let nz = noise(ux, uy, c) * 0.0007;
-        next_cells[i] = clamp(old + {DT} * delta[c] + lap * 0.007 + nz - pressure, 0.0, 1.0);
+        next_cells[i] = clamp(old + {DT} * delta[c] + lap * params.diffusion + nz - pressure, 0.0, 1.0);
     }
 }
 "#;

@@ -12,7 +12,7 @@ use primordia::bestiary::Bestiary;
 use primordia::chronicle::Chronicle;
 use primordia::cli::{self, Command, Options};
 use primordia::genome::GenomeVault;
-use primordia::gpu::{self, GpuStatus};
+use primordia::gpu;
 use primordia::headless;
 use primordia::ui::{
     brush::{self, Brush},
@@ -128,6 +128,17 @@ struct App {
     gpu_batch: u32,
     /// Smoothed wall time of the last GPU batch, ms.
     gpu_ms: f64,
+    /// GPU detail factor currently simulated (1 = same grid as CPU).
+    gpu_detail: usize,
+    /// Let the app pick the detail factor from measured GPU headroom.
+    gpu_detail_auto: bool,
+    detail_field: Option<primordia::detail::DetailField>,
+    /// (window start, ticks simulated, GPU seconds spent) for auto quality.
+    detail_window: (Instant, u64, f64),
+    /// Smoothed CPU cost per tick, ms (for the GPU-worth-it check).
+    cpu_tick_ms: f64,
+    /// User re-enabled the GPU after an automatic CPU fallback.
+    gpu_forced: bool,
     extinction_ticks: u64,
     extinction_threshold: u64,
     extinction_rebirths: u64,
@@ -161,7 +172,6 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) ->
     let chronicle = Chronicle::load_or_new();
     let bestiary = Bestiary::load_or_new();
     let genome_vault = GenomeVault::load_or_new();
-    let _gpu_status: GpuStatus = gpu::probe_gpu();
     let world = match opts.seed {
         Some(seed) => World::from_seed(seed, 132, 72, chronicle.suggest_bias()),
         None => World::new(132, 72, chronicle.suggest_bias()),
@@ -190,6 +200,12 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) ->
         gpu: None,
         gpu_batch: 4,
         gpu_ms: 0.0,
+        gpu_detail: 1,
+        gpu_detail_auto: true,
+        detail_field: None,
+        detail_window: (Instant::now(), 0, 0.0),
+        cpu_tick_ms: 0.0,
+        gpu_forced: false,
         extinction_ticks: 0,
         extinction_threshold: 1000,
         extinction_rebirths: 0,
@@ -247,12 +263,24 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) ->
                 if n > 0 {
                     let done = app.advance(n)?;
                     app.step_debt -= done as f64;
-                    app.tune_gpu_batch(sim_start.elapsed());
+                    let took = sim_start.elapsed();
+                    app.tune_gpu_batch(took);
+                    app.tune_gpu_detail(done, took, rate);
                 }
             } else {
+                let mut steps = 0u32;
                 while app.step_debt >= 1.0 && sim_start.elapsed() < SIM_BUDGET {
                     app.step_once()?;
                     app.step_debt -= 1.0;
+                    steps += 1;
+                }
+                if steps > 0 {
+                    let ms = sim_start.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+                    app.cpu_tick_ms = if app.cpu_tick_ms == 0.0 {
+                        ms
+                    } else {
+                        app.cpu_tick_ms * 0.9 + ms * 0.1
+                    };
                 }
             }
         }
@@ -463,6 +491,7 @@ impl App {
                 }
             },
             KeyCode::Char('g') => self.toggle_gpu(),
+            KeyCode::Char('G') => self.cycle_gpu_detail(),
 
             // --- time ---
             KeyCode::Char(' ') => {
@@ -587,6 +616,20 @@ impl App {
         }
     }
 
+    fn engine_label(&self) -> String {
+        if self.gpu_live_enabled {
+            format!(
+                "GPU {}x{} b{} {:.1}ms",
+                self.gpu_detail,
+                if self.gpu_detail_auto { "a" } else { "" },
+                self.gpu_batch,
+                self.gpu_ms
+            )
+        } else {
+            "CPU".to_string()
+        }
+    }
+
     fn brush_label(&self) -> String {
         format!(
             "{} r={}",
@@ -651,10 +694,112 @@ impl App {
             self.gpu_ms * 0.8 + ms * 0.2
         };
         let budget = SIM_BUDGET.as_secs_f64() * 1000.0;
+        // A single tick this slow risks driver watchdog resets; step down.
+        if self.gpu_batch == 1 && ms > 500.0 && self.gpu_detail > 1 {
+            let k = self.gpu_detail - 1;
+            self.set_gpu_detail(k, "tick too heavy for this GPU");
+            return;
+        }
         if ms > budget {
-            self.gpu_batch = (self.gpu_batch * 3 / 4).max(1);
+            // Shrink in proportion so one slow batch is never repeated.
+            let scaled = (self.gpu_batch as f64 * budget / ms).floor() as u32;
+            self.gpu_batch = scaled.clamp(1, (self.gpu_batch * 3 / 4).max(1));
         } else if ms < budget * 0.5 {
             self.gpu_batch = (self.gpu_batch + self.gpu_batch / 4 + 1).min(gpu::MAX_BATCH);
+        }
+    }
+
+    /// Auto quality: raise detail while the GPU has headroom at the current
+    /// speed, drop it as soon as the simulation falls behind.
+    fn tune_gpu_detail(&mut self, done: u32, took: Duration, rate: f64) {
+        let (start, ticks, secs) = self.detail_window;
+        self.detail_window = (start, ticks + done as u64, secs + took.as_secs_f64());
+        if start.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        let (_, ticks, secs) = self.detail_window;
+        self.detail_window = (Instant::now(), 0, 0.0);
+        if !self.gpu_detail_auto || ticks == 0 {
+            return;
+        }
+        let gpu_tick_ms = secs * 1000.0 / ticks as f64;
+        // A GPU that is slower than this machine's CPU (software rasterizer,
+        // weak iGPU, power-saving state) is not worth using at 1x.
+        if self.gpu_detail == 1
+            && !self.gpu_forced
+            && self.cpu_tick_ms > 0.0
+            && gpu_tick_ms > self.cpu_tick_ms * 1.25
+        {
+            self.gpu_live_enabled = false;
+            self.detail_field = None;
+            self.gpu_forced = true;
+            self.status_note = format!(
+                "GPU slower than CPU here ({gpu_tick_ms:.1} vs {:.1} ms/tick): back on CPU. g forces GPU",
+                self.cpu_tick_ms
+            );
+            return;
+        }
+        // Fraction of wall time the GPU path would need at the target rate.
+        let load = secs / ticks as f64 * rate;
+        let max_k = self.max_gpu_detail();
+        let k = self.gpu_detail;
+        let next_cost = (((k + 1) * (k + 1) * (k + 1) * (k + 1)) as f64) / ((k * k * k * k) as f64);
+        if load > 0.75 && k > 1 {
+            self.set_gpu_detail(k - 1, "auto: GPU saturated");
+        } else if k < max_k && load * next_cost < 0.45 {
+            self.set_gpu_detail(k + 1, "auto: GPU headroom");
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn max_gpu_detail(&self) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(1, |g| g.max_detail_for(&self.world))
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    fn max_gpu_detail(&self) -> usize {
+        1
+    }
+
+    fn set_gpu_detail(&mut self, k: usize, why: &str) {
+        let k = k.clamp(1, self.max_gpu_detail());
+        if k != self.gpu_detail {
+            self.gpu_detail = k;
+            self.detail_field = None;
+            // Probe the new cost with single ticks before batching up.
+            self.gpu_batch = 1;
+        }
+        let mode = if self.gpu_detail_auto {
+            "auto"
+        } else {
+            "fixed"
+        };
+        self.status_note = format!(
+            "GPU detail {k}x ({mode}): {}x{} sim grid  {why}",
+            self.world.w * k,
+            self.world.h * k
+        );
+    }
+
+    /// `G`: auto -> 1x -> 2x -> 3x -> auto.
+    fn cycle_gpu_detail(&mut self) {
+        if !self.gpu_live_enabled {
+            self.status_note = "GPU detail needs GPU mode (press g first)".into();
+            return;
+        }
+        let max_k = self.max_gpu_detail();
+        if self.gpu_detail_auto {
+            self.gpu_detail_auto = false;
+            self.set_gpu_detail(1, "");
+        } else if self.gpu_detail < max_k {
+            let k = self.gpu_detail + 1;
+            self.set_gpu_detail(k, "");
+        } else {
+            self.gpu_detail_auto = true;
+            let k = self.gpu_detail;
+            self.set_gpu_detail(k, "adapts to headroom");
         }
     }
 
@@ -670,6 +815,8 @@ impl App {
     fn toggle_gpu(&mut self) {
         if self.gpu_live_enabled {
             self.gpu_live_enabled = false;
+            self.detail_field = None;
+            self.gpu_detail = 1;
             self.status_note = "CPU RAYON MODE: GPU engine parked (state kept in sync)".into();
             return;
         }
@@ -684,6 +831,8 @@ impl App {
         }
         self.gpu_live_enabled = true;
         self.gpu_batch = 4;
+        self.gpu_detail = 1;
+        self.detail_window = (Instant::now(), 0, 0.0);
         let label = self
             .gpu
             .as_ref()
@@ -708,12 +857,14 @@ impl App {
         };
         // Work on a copy-free basis: on failure the CPU state is still the
         // last good readback, so falling back never corrupts the field.
-        match sim.advance(&mut self.world, n) {
+        match sim.advance_detailed(&mut self.world, &mut self.detail_field, self.gpu_detail, n) {
             Ok(done) => done,
             Err(err) => {
                 self.gpu_live_enabled = false;
                 // Drop the device entirely; a fresh one is created on next g.
                 self.gpu = None;
+                self.detail_field = None;
+                self.gpu_detail = 1;
                 self.status_note = format!("GPU fault: {err}; switched to CPU");
                 self.world.step();
                 1
@@ -914,6 +1065,15 @@ impl App {
                 fmt_speed(SPEEDS[self.speed_idx]),
                 self.tps
             )),
+            Span::styled(
+                self.engine_label(),
+                Style::default().fg(if self.gpu_live_enabled {
+                    Color::LightGreen
+                } else {
+                    Color::Gray
+                }),
+            ),
+            Span::raw("  "),
             Span::styled("●", Style::default().fg(brush_color)),
             Span::raw(format!(" {}", self.brush_label())),
         ];

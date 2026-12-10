@@ -29,6 +29,8 @@ pub struct Options {
     pub report_every: u64,
     /// Headless: simulate on the GPU backend (`--features gpu` builds).
     pub gpu: bool,
+    /// GPU detail factor (1 = same grid as the CPU, 2-3 = finer grid).
+    pub detail: usize,
 }
 
 impl Default for Options {
@@ -41,6 +43,7 @@ impl Default for Options {
             json: false,
             report_every: 0,
             gpu: false,
+            detail: 1,
         }
     }
 }
@@ -70,6 +73,7 @@ OPTIONS:
         --json             Headless report as JSON
         --every <N>        Headless: print a report every N ticks
         --gpu              Headless: run on the GPU backend (falls back to CPU)
+        --detail <K>       Headless/diagnose GPU detail factor 1-3 [default: 1]
         --gpu-diagnose     Probe the GPU, verify GPU == CPU, benchmark both, exit
     -h, --help             Print this help
     -V, --version          Print version
@@ -122,6 +126,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             "--headless" => headless = true,
             "--json" => opts.json = true,
             "--gpu" => opts.gpu = true,
+            "--detail" => {
+                let k = parse_u64(&flag, value())?;
+                if !(1..=3).contains(&k) {
+                    return Err(CliError("--detail must be 1, 2 or 3".into()));
+                }
+                opts.detail = k as usize;
+            }
             "--gpu-diagnose" => diagnose = true,
             "-s" | "--seed" => opts.seed = Some(parse_u64(&flag, value())?),
             "-t" | "--ticks" => opts.ticks = parse_u64(&flag, value())?,

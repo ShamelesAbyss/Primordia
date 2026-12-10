@@ -71,6 +71,7 @@ pub fn run(opts: &Options, mut emit: impl FnMut(&Report)) -> World {
         None => World::new(opts.width, opts.height, None),
     };
     let mut stepper = Stepper::new(opts.gpu);
+    stepper.set_detail(opts.detail);
     let start = Instant::now();
     while world.tick < opts.ticks {
         let mut n = opts.ticks - world.tick;
@@ -90,6 +91,10 @@ pub fn run(opts: &Options, mut emit: impl FnMut(&Report)) -> World {
 pub struct Stepper {
     #[cfg(feature = "gpu")]
     gpu: Option<crate::gpu::GpuSim>,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    detail: usize,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    field: Option<crate::detail::DetailField>,
 }
 
 impl Stepper {
@@ -111,15 +116,28 @@ impl Stepper {
             } else {
                 None
             };
-            Self { gpu }
+            Self {
+                gpu,
+                detail: 1,
+                field: None,
+            }
         }
         #[cfg(not(feature = "gpu"))]
         {
             if want_gpu {
                 eprintln!("backend: cpu (built without --features gpu)");
             }
-            Self {}
+            Self {
+                detail: 1,
+                field: None,
+            }
         }
+    }
+
+    /// Choose the GPU detail factor (ignored on the CPU backend).
+    pub fn set_detail(&mut self, k: usize) {
+        self.detail = k.clamp(1, crate::detail::MAX_DETAIL);
+        self.field = None;
     }
 
     pub fn is_gpu(&self) -> bool {
@@ -140,9 +158,11 @@ impl Stepper {
         if let Some(sim) = self.gpu.as_mut() {
             while world.tick < target {
                 let chunk = (target - world.tick).min(crate::gpu::MAX_BATCH as u64) as u32;
-                if let Err(err) = sim.advance(world, chunk) {
+                let res = sim.advance_detailed(world, &mut self.field, self.detail, chunk);
+                if let Err(err) = res {
                     eprintln!("GPU fault: {err}; continuing on CPU");
                     self.gpu = None;
+                    self.field = None;
                     break;
                 }
             }

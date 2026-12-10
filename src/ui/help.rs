@@ -14,6 +14,7 @@ pub const BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("m / n", "mutate current / best"),
             ("b / B", "breed best two / random two"),
             ("g", "toggle CPU / GPU engine"),
+            ("G", "GPU detail: auto / 1x / 2x / 3x"),
         ],
     ),
     (
