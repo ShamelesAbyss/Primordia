@@ -9,6 +9,8 @@ pub enum Command {
     Interactive(Options),
     /// Run without a terminal UI and print a report.
     Headless(Options),
+    /// Probe the GPU, run a CPU-vs-GPU correctness and speed check, exit.
+    GpuDiagnose(Options),
     Help,
     Version,
 }
@@ -25,6 +27,8 @@ pub struct Options {
     pub json: bool,
     /// Print a report every N ticks in headless mode (0 = only at the end).
     pub report_every: u64,
+    /// Headless: simulate on the GPU backend (`--features gpu` builds).
+    pub gpu: bool,
 }
 
 impl Default for Options {
@@ -36,6 +40,7 @@ impl Default for Options {
             height: 72,
             json: false,
             report_every: 0,
+            gpu: false,
         }
     }
 }
@@ -64,6 +69,8 @@ OPTIONS:
         --size <WxH>       Field size for headless mode [default: 132x72]
         --json             Headless report as JSON
         --every <N>        Headless: print a report every N ticks
+        --gpu              Headless: run on the GPU backend (falls back to CPU)
+        --gpu-diagnose     Probe the GPU, verify GPU == CPU, benchmark both, exit
     -h, --help             Print this help
     -V, --version          Print version
 ";
@@ -99,6 +106,7 @@ fn parse_size(value: Option<String>) -> Result<(usize, usize), CliError> {
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliError> {
     let mut opts = Options::default();
     let mut headless = false;
+    let mut diagnose = false;
     let mut args = args.into_iter();
 
     while let Some(arg) = args.next() {
@@ -113,6 +121,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             "-V" | "--version" => return Ok(Command::Version),
             "--headless" => headless = true,
             "--json" => opts.json = true,
+            "--gpu" => opts.gpu = true,
+            "--gpu-diagnose" => diagnose = true,
             "-s" | "--seed" => opts.seed = Some(parse_u64(&flag, value())?),
             "-t" | "--ticks" => opts.ticks = parse_u64(&flag, value())?,
             "--every" => opts.report_every = parse_u64(&flag, value())?,
@@ -125,7 +135,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
         }
     }
 
-    Ok(if headless {
+    Ok(if diagnose {
+        Command::GpuDiagnose(opts)
+    } else if headless {
         Command::Headless(opts)
     } else {
         Command::Interactive(opts)

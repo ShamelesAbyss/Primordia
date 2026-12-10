@@ -37,6 +37,7 @@ fn release_tps_at_default_size() {
             height: 72,
             json: true,
             report_every: 0,
+            ..Default::default()
         };
         let mut best = 0.0f64;
         let mut shape = (0, 0);

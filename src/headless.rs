@@ -70,15 +70,87 @@ pub fn run(opts: &Options, mut emit: impl FnMut(&Report)) -> World {
         Some(seed) => World::from_seed(seed, opts.width, opts.height, None),
         None => World::new(opts.width, opts.height, None),
     };
+    let mut stepper = Stepper::new(opts.gpu);
     let start = Instant::now();
-    for _ in 0..opts.ticks {
-        world.step();
+    while world.tick < opts.ticks {
+        let mut n = opts.ticks - world.tick;
+        if opts.report_every > 0 {
+            n = n.min(opts.report_every - world.tick % opts.report_every);
+        }
+        stepper.advance(&mut world, n);
         if opts.report_every > 0 && world.tick % opts.report_every == 0 && world.tick < opts.ticks {
             emit(&report(&world, tps(world.tick, start)));
         }
     }
     emit(&report(&world, tps(world.tick, start)));
     world
+}
+
+/// CPU or GPU tick driver with automatic CPU fallback.
+pub struct Stepper {
+    #[cfg(feature = "gpu")]
+    gpu: Option<crate::gpu::GpuSim>,
+}
+
+impl Stepper {
+    #[allow(unused_variables)]
+    pub fn new(want_gpu: bool) -> Self {
+        #[cfg(feature = "gpu")]
+        {
+            let gpu = if want_gpu {
+                match crate::gpu::GpuSim::new() {
+                    Ok(sim) => {
+                        eprintln!("backend: gpu {}", sim.adapter_label());
+                        Some(sim)
+                    }
+                    Err(err) => {
+                        eprintln!("backend: cpu (GPU unavailable: {err})");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            Self { gpu }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            if want_gpu {
+                eprintln!("backend: cpu (built without --features gpu)");
+            }
+            Self {}
+        }
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.is_some()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
+    /// Advance exactly `n` ticks.
+    pub fn advance(&mut self, world: &mut World, n: u64) {
+        let target = world.tick + n;
+        #[cfg(feature = "gpu")]
+        if let Some(sim) = self.gpu.as_mut() {
+            while world.tick < target {
+                let chunk = (target - world.tick).min(crate::gpu::MAX_BATCH as u64) as u32;
+                if let Err(err) = sim.advance(world, chunk) {
+                    eprintln!("GPU fault: {err}; continuing on CPU");
+                    self.gpu = None;
+                    break;
+                }
+            }
+        }
+        while world.tick < target {
+            world.step();
+        }
+    }
 }
 
 fn tps(ticks: u64, start: Instant) -> f64 {

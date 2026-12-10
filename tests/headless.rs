@@ -11,6 +11,7 @@ fn opts(seed: u64, ticks: u64, w: usize, h: usize) -> Options {
         height: h,
         json: true,
         report_every: 0,
+        ..Default::default()
     }
 }
 

@@ -76,6 +76,10 @@ fn main() -> Result<()> {
             });
             return Ok(());
         }
+        Command::GpuDiagnose(opts) => {
+            let ok = primordia::diagnose::run(&opts);
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         Command::Interactive(opts) => opts,
     };
 
@@ -119,7 +123,11 @@ struct App {
     status_note: String,
     gpu_live_enabled: bool,
     #[cfg(feature = "gpu")]
-    real_lenia_gpu: Option<gpu::RealLeniaGpuEngine>,
+    gpu: Option<gpu::GpuSim>,
+    /// Adaptive number of ticks per GPU submission.
+    gpu_batch: u32,
+    /// Smoothed wall time of the last GPU batch, ms.
+    gpu_ms: f64,
     extinction_ticks: u64,
     extinction_threshold: u64,
     extinction_rebirths: u64,
@@ -179,7 +187,9 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) ->
         status_note,
         gpu_live_enabled: false,
         #[cfg(feature = "gpu")]
-        real_lenia_gpu: None,
+        gpu: None,
+        gpu_batch: 4,
+        gpu_ms: 0.0,
         extinction_ticks: 0,
         extinction_threshold: 1000,
         extinction_rebirths: 0,
@@ -231,9 +241,19 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) ->
             let rate = BASE_TICKS_PER_SEC * SPEEDS[app.speed_idx];
             app.step_debt = (app.step_debt + dt * rate).min(rate * 0.25 + 1.0);
             let sim_start = Instant::now();
-            while app.step_debt >= 1.0 && sim_start.elapsed() < SIM_BUDGET {
-                app.step_once()?;
-                app.step_debt -= 1.0;
+            if app.gpu_live_enabled {
+                // GPU: one batched submission (one readback) per iteration.
+                let n = (app.step_debt.floor() as u32).min(app.gpu_batch);
+                if n > 0 {
+                    let done = app.advance(n)?;
+                    app.step_debt -= done as f64;
+                    app.tune_gpu_batch(sim_start.elapsed());
+                }
+            } else {
+                while app.step_debt >= 1.0 && sim_start.elapsed() < SIM_BUDGET {
+                    app.step_once()?;
+                    app.step_debt -= 1.0;
+                }
             }
         }
         app.update_tps();
@@ -442,14 +462,7 @@ impl App {
                     self.status_note = "need at least two saved genomes before breeding".into();
                 }
             },
-            KeyCode::Char('g') => {
-                self.gpu_live_enabled = !self.gpu_live_enabled;
-                self.status_note = if self.gpu_live_enabled {
-                    "GPU LIVE MODE ENABLED: prototype shader backend active".to_string()
-                } else {
-                    "CPU RAYON MODE ENABLED: full Primordia engine active".to_string()
-                };
-            }
+            KeyCode::Char('g') => self.toggle_gpu(),
 
             // --- time ---
             KeyCode::Char(' ') => {
@@ -599,18 +612,25 @@ impl App {
     /// Advance the simulation by one tick (CPU or GPU), including extinction
     /// recovery and telemetry sampling.
     fn step_once(&mut self) -> Result<()> {
-        if self.gpu_live_enabled {
-            self.gpu_step();
+        self.advance(1).map(|_| ())
+    }
+
+    /// Advance by up to `n` ticks. The GPU runs them as one batch; the CPU
+    /// runs exactly one tick per call. Returns ticks performed.
+    fn advance(&mut self, n: u32) -> Result<u32> {
+        let done = if self.gpu_live_enabled {
+            self.gpu_advance(n.max(1))
         } else {
             self.world.step();
-        }
+            1
+        };
 
         self.mass_hist.push(self.world.mass());
         self.entropy_hist.push(self.world.entropy_score);
         self.motion_hist.push(self.world.motion_score);
 
         if self.world.is_extinct() {
-            self.extinction_ticks = self.extinction_ticks.saturating_add(1);
+            self.extinction_ticks = self.extinction_ticks.saturating_add(done as u64);
         } else {
             self.extinction_ticks = 0;
         }
@@ -618,107 +638,85 @@ impl App {
         if self.extinction_ticks >= self.extinction_threshold {
             self.recover_from_extinction()?;
         }
-        Ok(())
+        Ok(done)
+    }
+
+    /// Grow or shrink the GPU batch so one submission stays inside the
+    /// simulation budget (keeps input responsive, avoids driver timeouts).
+    fn tune_gpu_batch(&mut self, took: Duration) {
+        let ms = took.as_secs_f64() * 1000.0;
+        self.gpu_ms = if self.gpu_ms == 0.0 {
+            ms
+        } else {
+            self.gpu_ms * 0.8 + ms * 0.2
+        };
+        let budget = SIM_BUDGET.as_secs_f64() * 1000.0;
+        if ms > budget {
+            self.gpu_batch = (self.gpu_batch * 3 / 4).max(1);
+        } else if ms < budget * 0.5 {
+            self.gpu_batch = (self.gpu_batch + self.gpu_batch / 4 + 1).min(gpu::MAX_BATCH);
+        }
     }
 
     #[cfg(not(feature = "gpu"))]
-    fn gpu_step(&mut self) {
+    fn toggle_gpu(&mut self) {
         self.gpu_live_enabled = false;
-        self.status_note = "GPU live unavailable in CPU build, returned to CPU".to_string();
-        self.world.step();
+        self.status_note =
+            "GPU unavailable: this build has no GPU support (cargo build --release --features gpu)"
+                .to_string();
     }
 
     #[cfg(feature = "gpu")]
-    fn gpu_step(&mut self) {
-        let world = &mut self.world;
-        let mut gpu_rules = Vec::with_capacity(world.rules.len());
-        let mut gpu_taps = Vec::new();
-
-        for rule in &world.rules {
-            let tap_start = gpu_taps.len() as u32;
-
-            for tap in &rule.taps {
-                gpu_taps.push(gpu::GpuTapData {
-                    dx: tap.dx,
-                    dy: tap.dy,
-                    weight: tap.weight,
-                    _pad: 0.0,
-                });
-            }
-
-            gpu_rules.push(gpu::GpuRuleData {
-                src_ch: rule.from as u32,
-                to: rule.to as u32,
-                tap_start,
-                tap_count: rule.taps.len() as u32,
-                mu: rule.mu,
-                sigma: rule.sigma,
-                weight: rule.weight,
-                _pad: 0.0,
-            });
+    fn toggle_gpu(&mut self) {
+        if self.gpu_live_enabled {
+            self.gpu_live_enabled = false;
+            self.status_note = "CPU RAYON MODE: GPU engine parked (state kept in sync)".into();
+            return;
         }
-
-        let needs_engine = self
-            .real_lenia_gpu
-            .as_ref()
-            .map(|engine| {
-                !engine.matches(
-                    world.w as u32,
-                    world.h as u32,
-                    world.channels as u32,
-                    world.cells.len(),
-                    gpu_rules.len(),
-                    gpu_taps.len(),
-                )
-            })
-            .unwrap_or(true);
-
-        if needs_engine {
-            match gpu::RealLeniaGpuEngine::new(
-                world.w as u32,
-                world.h as u32,
-                world.channels as u32,
-                world.cells.len(),
-                gpu_rules.len(),
-                gpu_taps.len(),
-            ) {
-                Ok(engine) => {
-                    self.real_lenia_gpu = Some(engine);
-                }
+        if self.gpu.is_none() {
+            match gpu::GpuSim::new() {
+                Ok(sim) => self.gpu = Some(sim),
                 Err(err) => {
-                    self.gpu_live_enabled = false;
-                    self.real_lenia_gpu = None;
-                    self.status_note = format!("GPU init failed: {}, returned to CPU", err);
-                    world.step();
+                    self.status_note = format!("GPU unavailable: {err}; staying on CPU");
                     return;
                 }
             }
         }
+        self.gpu_live_enabled = true;
+        self.gpu_batch = 4;
+        let label = self
+            .gpu
+            .as_ref()
+            .map(|g| g.adapter_label())
+            .unwrap_or_default();
+        self.status_note = format!("GPU MODE: {label}, resident state, batched ticks");
+    }
 
-        let result = self
-            .real_lenia_gpu
-            .as_mut()
-            .expect("GPU engine should exist after initialization")
-            .step(&world.cells, &gpu_rules, &gpu_taps);
+    #[cfg(not(feature = "gpu"))]
+    fn gpu_advance(&mut self, _n: u32) -> u32 {
+        self.gpu_live_enabled = false;
+        self.world.step();
+        1
+    }
 
-        match result {
-            Ok(next_cells) if next_cells.len() == world.cells.len() => {
-                world.cells = next_cells;
-                world.tick = world.tick.saturating_add(1);
-                world.update_motion_memory();
-            }
-            Ok(_) => {
-                self.gpu_live_enabled = false;
-                self.real_lenia_gpu = None;
-                self.status_note =
-                    "GPU live disabled: readback size mismatch, returned to CPU".to_string();
-                world.step();
-            }
+    #[cfg(feature = "gpu")]
+    fn gpu_advance(&mut self, n: u32) -> u32 {
+        let Some(sim) = self.gpu.as_mut() else {
+            self.gpu_live_enabled = false;
+            self.world.step();
+            return 1;
+        };
+        // Work on a copy-free basis: on failure the CPU state is still the
+        // last good readback, so falling back never corrupts the field.
+        match sim.advance(&mut self.world, n) {
+            Ok(done) => done,
             Err(err) => {
                 self.gpu_live_enabled = false;
-                self.real_lenia_gpu = None;
-                self.status_note = format!("GPU live disabled: {}, returned to CPU", err);
-                world.step();
+                // Drop the device entirely; a fresh one is created on next g.
+                self.gpu = None;
+                self.status_note = format!("GPU fault: {err}; switched to CPU");
+                self.world.step();
+                1
             }
         }
     }

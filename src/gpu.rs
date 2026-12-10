@@ -1,3 +1,19 @@
+//! Optional wgpu compute backend.
+//!
+//! Design (see docs/GPU.md):
+//! * One device per [`GpuSim`], created once and reused for the whole session.
+//!   Pipelines, bind groups and buffers are cached and only reallocated when
+//!   the field shape or rule topology outgrows them.
+//! * Simulation state stays resident in two ping-pong storage buffers. The CPU
+//!   copy is only uploaded when it diverges from the last synced mirror (brush,
+//!   reseed, genome injection, resize) and is read back once per batch.
+//! * Many ticks are dispatched per submission; telemetry is folded per batch.
+//! * The shader reproduces `World::step` exactly (same accumulation order,
+//!   diffusion, pressure and the 64-bit deterministic noise hash, emulated with
+//!   32-bit limbs), so CPU and GPU agree to float rounding.
+//! * Validation errors, out-of-memory and device loss are captured and surfaced
+//!   as `Err`, letting the caller fall back to the CPU without crashing.
+
 #[derive(Debug, Clone)]
 pub struct GpuStatus {
     pub enabled: bool,
@@ -39,1122 +55,784 @@ impl GpuStatus {
     }
 }
 
-#[cfg(feature = "gpu")]
-pub struct GpuEngine {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
-    #[allow(dead_code)]
-    layout: wgpu::BindGroupLayout,
-    cells_buffer: wgpu::Buffer,
-    next_buffer: wgpu::Buffer,
-    params_buffer: wgpu::Buffer,
-    width: u32,
-    height: u32,
-    channels: u32,
-    len: usize,
-}
+/// Largest batch of ticks submitted at once (bounded by the params ring).
+pub const MAX_BATCH: u32 = 64;
+/// Default VRAM budget for simulation buffers, overridable with
+/// `PRIMORDIA_GPU_MEM_MB`.
+pub const DEFAULT_MEM_BUDGET_MB: u64 = 1024;
 
 #[cfg(feature = "gpu")]
-impl GpuEngine {
-    pub async fn new(width: u32, height: u32, channels: u32) -> Result<Self, String> {
-        let instance = wgpu::Instance::default();
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-            .ok_or_else(|| "no GPU adapter found".to_string())?;
-
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("Primordia GPU Engine Device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
-                    memory_hints: wgpu::MemoryHints::Performance,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .map_err(|err| format!("request_device failed: {err:?}"))?;
-
-        let len = (width * height * channels) as usize;
-        let buffer_size = (len * std::mem::size_of::<f32>()) as u64;
-
-        let cells_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia GPU Engine Cells"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        let next_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia GPU Engine Next"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia GPU Engine Params"),
-            size: (4 * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Primordia GPU Engine Shader"),
-            source: wgpu::ShaderSource::Wgsl(PRIMORDIA_STEP_WGSL.into()),
-        });
-
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Primordia GPU Engine Layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Primordia GPU Engine Pipeline Layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Primordia GPU Engine Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        Ok(Self {
-            device,
-            queue,
-            pipeline,
-            layout,
-            cells_buffer,
-            next_buffer,
-            params_buffer,
-            width,
-            height,
-            channels,
-            len,
-        })
-    }
-
-    pub fn run_one_step(&self, cells: &[f32]) -> Result<(), String> {
-        if cells.len() != self.len {
-            return Err(format!(
-                "cell length mismatch: got {}, expected {}",
-                cells.len(),
-                self.len
-            ));
-        }
-
-        let params = [self.width, self.height, self.channels, self.len as u32];
-
-        self.queue
-            .write_buffer(&self.cells_buffer, 0, bytemuck::cast_slice(cells));
-        self.queue
-            .write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&params));
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Primordia GPU Engine Bind Group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.cells_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.next_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.params_buffer.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Primordia GPU Engine Encoder"),
-            });
-
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Primordia GPU Engine Compute Pass"),
-                timestamp_writes: None,
-            });
-
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups((self.width + 7) / 8, (self.height + 7) / 8, 1);
-        }
-
-        self.queue.submit(Some(encoder.finish()));
-        self.device.poll(wgpu::Maintain::Wait);
-
-        Ok(())
-    }
-    #[allow(dead_code)]
-    pub fn run_one_step_readback(&self, cells: &[f32]) -> Result<Vec<f32>, String> {
-        if cells.len() != self.len {
-            return Err(format!(
-                "cell length mismatch: got {}, expected {}",
-                cells.len(),
-                self.len
-            ));
-        }
-
-        let params = [self.width, self.height, self.channels, self.len as u32];
-        let byte_size = (self.len * std::mem::size_of::<f32>()) as u64;
-
-        self.queue
-            .write_buffer(&self.cells_buffer, 0, bytemuck::cast_slice(cells));
-        self.queue
-            .write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&params));
-
-        let readback_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia GPU Readback Buffer"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Primordia GPU Readback Bind Group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.cells_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.next_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.params_buffer.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Primordia GPU Readback Encoder"),
-            });
-
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Primordia GPU Readback Compute Pass"),
-                timestamp_writes: None,
-            });
-
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups((self.width + 7) / 8, (self.height + 7) / 8, 1);
-        }
-
-        encoder.copy_buffer_to_buffer(&self.next_buffer, 0, &readback_buffer, 0, byte_size);
-
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = readback_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-
-        self.device.poll(wgpu::Maintain::Wait);
-
-        receiver
-            .recv()
-            .map_err(|err| format!("GPU readback receive failed: {err:?}"))?
-            .map_err(|err| format!("GPU readback map failed: {err:?}"))?;
-
-        let mapped = slice.get_mapped_range();
-        let values = bytemuck::cast_slice::<u8, f32>(&mapped).to_vec();
-
-        drop(mapped);
-        readback_buffer.unmap();
-
-        Ok(values)
-    }
-}
+pub use imp::*;
 
 #[cfg(feature = "gpu")]
-const PRIMORDIA_STEP_WGSL: &str = r#"
-struct Params {
-    width: u32,
-    height: u32,
-    channels: u32,
-    len: u32,
-}
+mod imp {
+    use super::*;
+    use crate::World;
+    use std::collections::HashMap;
+    use std::num::NonZeroU64;
+    use std::sync::{Arc, Mutex};
 
-@group(0) @binding(0)
-var<storage, read> cells: array<f32>;
-
-@group(0) @binding(1)
-var<storage, read_write> next_cells: array<f32>;
-
-@group(0) @binding(2)
-var<uniform> params: Params;
-
-fn wrap(v: i32, max_v: u32) -> u32 {
-    let m = i32(max_v);
-    return u32(((v % m) + m) % m);
-}
-
-fn idx(x: u32, y: u32, c: u32) -> u32 {
-    return ((y * params.width + x) * params.channels + c);
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = gid.x;
-    let y = gid.y;
-
-    if (x >= params.width || y >= params.height) {
-        return;
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct GpuRuleData {
+        pub src_ch: u32,
+        pub to: u32,
+        pub tap_start: u32,
+        pub tap_count: u32,
+        pub mu: f32,
+        pub sigma: f32,
+        pub weight: f32,
+        pub _pad: f32,
     }
 
-    for (var c: u32 = 0u; c < params.channels; c = c + 1u) {
-        let i = idx(x, y, c);
-        let old = cells[i];
-
-        let up = wrap(i32(y) - 1, params.height);
-        let down = wrap(i32(y) + 1, params.height);
-        let left = wrap(i32(x) - 1, params.width);
-        let right = wrap(i32(x) + 1, params.width);
-
-        var lap = 0.0;
-        lap = lap + cells[idx(x, up, c)];
-        lap = lap + cells[idx(x, down, c)];
-        lap = lap + cells[idx(left, y, c)];
-        lap = lap + cells[idx(right, y, c)];
-        lap = lap - old * 4.0;
-
-        let growth = old * 0.985 + lap * 0.08 + 0.001;
-        next_cells[i] = clamp(growth, 0.0, 1.0);
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct GpuTapData {
+        pub dx: i32,
+        pub dy: i32,
+        pub weight: f32,
+        pub _pad: f32,
     }
-}
-"#;
 
-#[cfg(feature = "gpu")]
-pub fn probe_gpu() -> GpuStatus {
-    pollster::block_on(async {
-        let instance = wgpu::Instance::default();
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Params {
+        width: u32,
+        height: u32,
+        channels: u32,
+        rule_count: u32,
+        seed_lo: u32,
+        seed_hi: u32,
+        tick_lo: u32,
+        tick_hi: u32,
+    }
 
-        let Some(adapter) = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-        else {
-            return GpuStatus {
-                enabled: true,
-                available: false,
-                compute_ok: false,
-                adapter_name: "none".to_string(),
-                backend: "unavailable".to_string(),
-                note: "GPU feature enabled, but no adapter found. Falling back to Rayon CPU."
-                    .to_string(),
-            };
-        };
+    const TILE: u32 = 16;
+    const MAX_CH: usize = 16;
 
-        let info = adapter.get_info();
-
-        let run_step_test = std::env::var("PRIMORDIA_GPU_STEP_TEST")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-
-        let compute_ok = if run_step_test {
-            match GpuEngine::new(32, 18, 4).await {
-                Ok(engine) => {
-                    let len = (32 * 18 * 4) as usize;
-                    let mut cells = vec![0.0_f32; len];
-
-                    for y in 7..11 {
-                        for x in 12..20 {
-                            for c in 0..4 {
-                                let idx = ((y * 32 + x) * 4 + c) as usize;
-                                cells[idx] = 0.25 + c as f32 * 0.08;
-                            }
-                        }
-                    }
-
-                    engine.run_one_step(&cells).is_ok()
-                }
-                Err(_) => false,
+    /// Flatten world rules into GPU tables. Returns (rules, taps, halo).
+    pub fn flatten_rules(world: &World) -> (Vec<GpuRuleData>, Vec<GpuTapData>, u32) {
+        let mut rules = Vec::with_capacity(world.rules.len());
+        let mut taps = Vec::new();
+        let mut reach = 1i32;
+        for rule in &world.rules {
+            let tap_start = taps.len() as u32;
+            for tap in &rule.taps {
+                reach = reach.max(tap.dx.abs()).max(tap.dy.abs());
+                taps.push(GpuTapData {
+                    dx: tap.dx,
+                    dy: tap.dy,
+                    weight: tap.weight,
+                    _pad: 0.0,
+                });
             }
-        } else {
-            false
-        };
-
-        GpuStatus {
-            enabled: true,
-            available: true,
-            compute_ok,
-            adapter_name: info.name,
-            backend: format!("{:?}", info.backend),
-            note: if compute_ok {
-                "GPU adapter detected and persistent engine step test passed.".to_string()
-            } else if run_step_test {
-                "GPU adapter detected, but persistent engine step test failed. Falling back to Rayon CPU."
-                    .to_string()
-            } else {
-                "GPU adapter detected. Persistent engine test skipped unless PRIMORDIA_GPU_STEP_TEST=1."
-                    .to_string()
-            },
+            rules.push(GpuRuleData {
+                src_ch: rule.from as u32,
+                to: rule.to as u32,
+                tap_start,
+                tap_count: rule.taps.len() as u32,
+                mu: rule.mu,
+                sigma: rule.sigma,
+                weight: rule.weight,
+                _pad: 0.0,
+            });
         }
-    })
-}
+        // Round the halo up so a handful of pipelines cover every radius.
+        let halo = (reach.max(1) as u32).div_ceil(4) * 4;
+        (rules, taps, halo)
+    }
 
-#[cfg(not(feature = "gpu"))]
-pub fn probe_gpu() -> GpuStatus {
-    GpuStatus::disabled()
-}
+    struct Field {
+        w: u32,
+        h: u32,
+        channels: u32,
+        cell_len: usize,
+        state: [wgpu::Buffer; 2],
+        readback: wgpu::Buffer,
+        rules_buf: wgpu::Buffer,
+        taps_buf: wgpu::Buffer,
+        rule_cap: usize,
+        tap_cap: usize,
+        bind_groups: [wgpu::BindGroup; 2],
+        /// Index of the buffer holding the current state.
+        cur: usize,
+    }
 
-#[cfg(feature = "gpu")]
-#[allow(dead_code)]
-pub fn real_world_bridge_test(
-    width: u32,
-    height: u32,
-    channels: u32,
-    cells: &[f32],
-) -> Result<String, String> {
-    pollster::block_on(async {
-        let engine = GpuEngine::new(width, height, channels).await?;
-        engine.run_one_step(cells)?;
+    #[derive(Default)]
+    struct ErrorSink {
+        lost: Option<String>,
+        error: Option<String>,
+    }
 
-        Ok(format!(
-            "GPU bridge accepted real world buffer {}x{}x{} cells={}",
-            width,
-            height,
-            channels,
-            cells.len()
-        ))
-    })
-}
+    /// Persistent GPU simulation engine.
+    pub struct GpuSim {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        info: wgpu::AdapterInfo,
+        limits: wgpu::Limits,
+        layout: wgpu::BindGroupLayout,
+        pipeline_layout: wgpu::PipelineLayout,
+        pipelines: HashMap<u32, wgpu::ComputePipeline>,
+        params_buf: wgpu::Buffer,
+        params_stride: u64,
+        field: Option<Field>,
+        /// Exact copy of what the GPU current-state buffer holds.
+        mirror: Vec<f32>,
+        rules_cache: Vec<GpuRuleData>,
+        taps_cache: Vec<GpuTapData>,
+        sink: Arc<Mutex<ErrorSink>>,
+        mem_budget: u64,
+        pub uploads: u64,
+        pub readbacks: u64,
+        pub submits: u64,
+    }
 
-#[cfg(not(feature = "gpu"))]
-#[allow(dead_code)]
-pub fn real_world_bridge_test(
-    _width: u32,
-    _height: u32,
-    _channels: u32,
-    _cells: &[f32],
-) -> Result<String, String> {
-    Err("GPU feature disabled".to_string())
-}
+    fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }
+    }
 
-#[cfg(feature = "gpu")]
-#[allow(dead_code)]
-pub fn live_step_readback(
-    width: u32,
-    height: u32,
-    channels: u32,
-    cells: &[f32],
-) -> Result<Vec<f32>, String> {
-    pollster::block_on(async {
-        let engine = GpuEngine::new(width, height, channels).await?;
-        engine.run_one_step_readback(cells)
-    })
-}
+    fn request_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+        let force_fallback =
+            std::env::var("PRIMORDIA_GPU_FALLBACK_ADAPTER").is_ok_and(|v| v == "1");
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: force_fallback,
+        }))
+    }
 
-#[cfg(not(feature = "gpu"))]
-#[allow(dead_code)]
-pub fn live_step_readback(
-    _width: u32,
-    _height: u32,
-    _channels: u32,
-    _cells: &[f32],
-) -> Result<Vec<f32>, String> {
-    Err("GPU feature disabled".to_string())
-}
+    impl GpuSim {
+        pub fn new() -> Result<Self, String> {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+                ..Default::default()
+            });
+            let adapter = request_adapter(&instance).ok_or("no GPU adapter found")?;
+            let info = adapter.get_info();
+            let alimits = adapter.limits();
 
-#[cfg(feature = "gpu")]
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct GpuRuleData {
-    pub src_ch: u32,
-    pub to: u32,
-    pub tap_start: u32,
-    pub tap_count: u32,
-    pub mu: f32,
-    pub sigma: f32,
-    pub weight: f32,
-    pub _pad: f32,
-}
+            // Conservative baseline, raised only where the simulation needs it
+            // and the adapter supports it.
+            let mut limits = wgpu::Limits::downlevel_defaults();
+            limits.max_storage_buffer_binding_size = alimits.max_storage_buffer_binding_size;
+            limits.max_buffer_size = alimits.max_buffer_size;
+            limits.max_compute_workgroup_storage_size = alimits.max_compute_workgroup_storage_size;
+            limits.max_compute_invocations_per_workgroup = 256;
+            limits.max_compute_workgroup_size_x = 16;
+            limits.max_compute_workgroup_size_y = 16;
 
-#[cfg(feature = "gpu")]
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct GpuTapData {
-    pub dx: i32,
-    pub dy: i32,
-    pub weight: f32,
-    pub _pad: f32,
-}
-
-#[cfg(feature = "gpu")]
-#[allow(dead_code)]
-pub fn live_lenia_step_readback(
-    width: u32,
-    height: u32,
-    channels: u32,
-    cells: &[f32],
-    rules: &[GpuRuleData],
-    taps: &[GpuTapData],
-) -> Result<Vec<f32>, String> {
-    pollster::block_on(async {
-        let instance = wgpu::Instance::default();
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-            .ok_or_else(|| "no GPU adapter found".to_string())?;
-
-        let (device, queue) = adapter
-            .request_device(
+            let (device, queue) = pollster::block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
-                    label: Some("Primordia Real Lenia GPU Device"),
+                    label: Some("Primordia device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
+                    required_limits: limits.clone(),
                     memory_hints: wgpu::MemoryHints::Performance,
-                    ..Default::default()
                 },
                 None,
-            )
-            .await
-            .map_err(|err| format!("request_device failed: {err:?}"))?;
+            ))
+            .map_err(|e| format!("request_device failed: {e}"))?;
 
-        let len = cells.len();
-        let cell_bytes = (len * std::mem::size_of::<f32>()) as u64;
-        let rule_bytes = (rules.len().max(1) * std::mem::size_of::<GpuRuleData>()) as u64;
-        let tap_bytes = (taps.len().max(1) * std::mem::size_of::<GpuTapData>()) as u64;
+            let sink = Arc::new(Mutex::new(ErrorSink::default()));
+            {
+                let sink = sink.clone();
+                device.on_uncaptured_error(Box::new(move |err| {
+                    if let Ok(mut s) = sink.lock() {
+                        s.error.get_or_insert_with(|| err.to_string());
+                    }
+                }));
+            }
+            {
+                let sink = sink.clone();
+                device.set_device_lost_callback(move |reason, msg| {
+                    if let Ok(mut s) = sink.lock() {
+                        s.lost.get_or_insert_with(|| format!("{reason:?}: {msg}"));
+                    }
+                });
+            }
 
-        let cells_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Real Cells"),
-            size: cell_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let next_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Real Next"),
-            size: cell_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        let rules_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Real Rules"),
-            size: rule_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let taps_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Real Taps"),
-            size: tap_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let params = [
-            width,
-            height,
-            channels,
-            len as u32,
-            rules.len() as u32,
-            taps.len() as u32,
-            0,
-            0,
-        ];
-
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Real Params"),
-            size: (params.len() * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Real Readback"),
-            size: cell_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        queue.write_buffer(&cells_buffer, 0, bytemuck::cast_slice(cells));
-        queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params));
-
-        if !rules.is_empty() {
-            queue.write_buffer(&rules_buffer, 0, bytemuck::cast_slice(rules));
-        }
-
-        if !taps.is_empty() {
-            queue.write_buffer(&taps_buffer, 0, bytemuck::cast_slice(taps));
-        }
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Primordia Real Lenia Shader"),
-            source: wgpu::ShaderSource::Wgsl(REAL_LENIA_WGSL.into()),
-        });
-
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Primordia Real Lenia Layout"),
-            entries: &[
-                storage_entry(0, true),
-                storage_entry(1, false),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+            let uniform_entry = wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<Params>() as u64),
                 },
-            ],
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Primordia Real Lenia Bind Group"),
-            layout: &layout,
-            entries: &[
-                bind_entry(0, &cells_buffer),
-                bind_entry(1, &next_buffer),
-                bind_entry(2, &rules_buffer),
-                bind_entry(3, &taps_buffer),
-                bind_entry(4, &params_buffer),
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Primordia Real Lenia Pipeline Layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Primordia Real Lenia Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Primordia Real Lenia Encoder"),
-        });
-
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Primordia Real Lenia Pass"),
-                timestamp_writes: None,
+                count: None,
+            };
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Primordia layout"),
+                entries: &[
+                    storage_entry(0, true),
+                    storage_entry(1, false),
+                    storage_entry(2, true),
+                    storage_entry(3, true),
+                    uniform_entry,
+                ],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Primordia pipeline layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
             });
 
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
+            let align = limits.min_uniform_buffer_offset_alignment.max(1) as u64;
+            let params_stride = (std::mem::size_of::<Params>() as u64).div_ceil(align) * align;
+            let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Primordia params ring"),
+                size: params_stride * MAX_BATCH as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            let mem_budget = std::env::var("PRIMORDIA_GPU_MEM_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(DEFAULT_MEM_BUDGET_MB)
+                * 1024
+                * 1024;
+
+            Ok(Self {
+                device,
+                queue,
+                info,
+                limits,
+                layout,
+                pipeline_layout,
+                pipelines: HashMap::new(),
+                params_buf,
+                params_stride,
+                field: None,
+                mirror: Vec::new(),
+                rules_cache: Vec::new(),
+                taps_cache: Vec::new(),
+                sink,
+                mem_budget,
+                uploads: 0,
+                readbacks: 0,
+                submits: 0,
+            })
         }
 
-        encoder.copy_buffer_to_buffer(&next_buffer, 0, &readback_buffer, 0, cell_bytes);
-        queue.submit(Some(encoder.finish()));
+        pub fn adapter_label(&self) -> String {
+            format!("{} ({:?})", self.info.name, self.info.backend)
+        }
 
-        let slice = readback_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
+        pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+            &self.info
+        }
 
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
+        fn check_health(&self) -> Result<(), String> {
+            let s = self.sink.lock().map_err(|_| "GPU error sink poisoned")?;
+            if let Some(lost) = &s.lost {
+                return Err(format!("GPU device lost ({lost})"));
+            }
+            if let Some(err) = &s.error {
+                return Err(format!("GPU error: {err}"));
+            }
+            Ok(())
+        }
 
-        device.poll(wgpu::Maintain::Wait);
+        fn pipeline(&mut self, halo: u32) -> Result<(), String> {
+            if self.pipelines.contains_key(&halo) {
+                return Ok(());
+            }
+            let tw = TILE + 2 * halo;
+            let bytes = tw * tw * 4;
+            if bytes > self.limits.max_compute_workgroup_storage_size {
+                return Err(format!(
+                    "kernel halo {halo} needs {bytes} B workgroup memory (limit {})",
+                    self.limits.max_compute_workgroup_storage_size
+                ));
+            }
+            let src = SHADER
+                .replace("{HALO}", &halo.to_string())
+                .replace("{DT}", &format!("{:?}", crate::world::DT));
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Primordia step"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                });
+            let pipeline = self
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("Primordia step pipeline"),
+                    layout: Some(&self.pipeline_layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+            if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
+                return Err(format!("shader/pipeline error: {err}"));
+            }
+            self.pipelines.insert(halo, pipeline);
+            Ok(())
+        }
 
-        receiver
-            .recv()
-            .map_err(|err| format!("GPU readback receive failed: {err:?}"))?
-            .map_err(|err| format!("GPU readback map failed: {err:?}"))?;
+        fn make_bind_groups(
+            &self,
+            state: &[wgpu::Buffer; 2],
+            rules_buf: &wgpu::Buffer,
+            taps_buf: &wgpu::Buffer,
+        ) -> [wgpu::BindGroup; 2] {
+            let mk = |src: usize| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Primordia bind group"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: state[src].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: state[1 - src].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: rules_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: taps_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.params_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(std::mem::size_of::<Params>() as u64),
+                            }),
+                        },
+                    ],
+                })
+            };
+            [mk(0), mk(1)]
+        }
 
-        let mapped = slice.get_mapped_range();
-        let values = bytemuck::cast_slice::<u8, f32>(&mapped).to_vec();
-        drop(mapped);
-        readback_buffer.unmap();
+        /// Bytes of GPU memory a field of this shape needs.
+        pub fn field_bytes(cell_len: usize, rules: usize, taps: usize) -> u64 {
+            let cell = (cell_len * 4) as u64;
+            cell * 3 + (rules.max(1) * 32 + taps.max(1) * 16) as u64
+        }
 
-        Ok(values)
-    })
-}
+        /// Make sure buffers exist for this world. Returns true if reallocated.
+        fn ensure_field(
+            &mut self,
+            world: &World,
+            rules: usize,
+            taps: usize,
+        ) -> Result<bool, String> {
+            let (w, h, ch) = (world.w as u32, world.h as u32, world.channels as u32);
+            let cell_len = world.cells.len();
+            if world.channels > MAX_CH {
+                return Err(format!(
+                    "{} channels exceeds GPU limit {MAX_CH}",
+                    world.channels
+                ));
+            }
+            if let Some(f) = &self.field {
+                if f.w == w
+                    && f.h == h
+                    && f.channels == ch
+                    && rules <= f.rule_cap
+                    && taps <= f.tap_cap
+                {
+                    return Ok(false);
+                }
+            }
+            let cell_bytes = (cell_len * 4) as u64;
+            let need = Self::field_bytes(cell_len, rules, taps);
+            if need > self.mem_budget {
+                return Err(format!(
+                    "field needs {} MB, over GPU budget {} MB (PRIMORDIA_GPU_MEM_MB)",
+                    need >> 20,
+                    self.mem_budget >> 20
+                ));
+            }
+            if cell_bytes > self.limits.max_storage_buffer_binding_size as u64 {
+                return Err(format!(
+                    "field of {cell_bytes} B exceeds storage binding limit {}",
+                    self.limits.max_storage_buffer_binding_size
+                ));
+            }
 
-#[cfg(feature = "gpu")]
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
+            // Drop the old field before allocating to keep peak memory low.
+            self.field = None;
+            // Headroom so small rule mutations never force reallocation.
+            let rule_cap = (rules.max(1) * 3 / 2).max(32);
+            let tap_cap = (taps.max(1) * 3 / 2).max(4096);
+
+            self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mk = |label, size, usage| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            use wgpu::BufferUsages as U;
+            let state = [
+                mk(
+                    "Primordia state A",
+                    cell_bytes,
+                    U::STORAGE | U::COPY_DST | U::COPY_SRC,
+                ),
+                mk(
+                    "Primordia state B",
+                    cell_bytes,
+                    U::STORAGE | U::COPY_DST | U::COPY_SRC,
+                ),
+            ];
+            let readback = mk("Primordia readback", cell_bytes, U::MAP_READ | U::COPY_DST);
+            let rules_buf = mk(
+                "Primordia rules",
+                (rule_cap * 32) as u64,
+                U::STORAGE | U::COPY_DST,
+            );
+            let taps_buf = mk(
+                "Primordia taps",
+                (tap_cap * 16) as u64,
+                U::STORAGE | U::COPY_DST,
+            );
+            let validation = pollster::block_on(self.device.pop_error_scope());
+            let oom = pollster::block_on(self.device.pop_error_scope());
+            if let Some(err) = oom.or(validation) {
+                return Err(format!("GPU allocation failed: {err}"));
+            }
+
+            let bind_groups = self.make_bind_groups(&state, &rules_buf, &taps_buf);
+            let field = Field {
+                w,
+                h,
+                channels: ch,
+                cell_len,
+                state,
+                readback,
+                rules_buf,
+                taps_buf,
+                rule_cap,
+                tap_cap,
+                bind_groups,
+                cur: 0,
+            };
+            self.field = Some(field);
+            self.mirror.clear();
+            self.rules_cache.clear();
+            self.taps_cache.clear();
+            Ok(true)
+        }
+
+        /// Push CPU-side changes (cells, rules) to the GPU if they differ from
+        /// what the GPU already holds.
+        fn sync_in(&mut self, world: &World) -> Result<u32, String> {
+            let (rules, taps, halo) = flatten_rules(world);
+            self.pipeline(halo)?;
+            self.ensure_field(world, rules.len(), taps.len())?;
+            let f = self.field.as_ref().expect("field allocated");
+            if self.rules_cache != rules || self.taps_cache != taps {
+                if !rules.is_empty() {
+                    self.queue
+                        .write_buffer(&f.rules_buf, 0, bytemuck::cast_slice(&rules));
+                }
+                if !taps.is_empty() {
+                    self.queue
+                        .write_buffer(&f.taps_buf, 0, bytemuck::cast_slice(&taps));
+                }
+                self.rules_cache = rules;
+                self.taps_cache = taps;
+            }
+            if self.mirror != world.cells {
+                self.queue
+                    .write_buffer(&f.state[f.cur], 0, bytemuck::cast_slice(&world.cells));
+                self.mirror.clear();
+                self.mirror.extend_from_slice(&world.cells);
+                self.uploads += 1;
+            }
+            Ok(halo)
+        }
+
+        /// Run `steps` ticks on the GPU and read the result back once.
+        fn run_batch(&mut self, world: &mut World, steps: u32, halo: u32) -> Result<(), String> {
+            let steps = steps.clamp(1, MAX_BATCH);
+            let f = self.field.as_mut().expect("field allocated");
+            let mut block = vec![0u8; (self.params_stride * steps as u64) as usize];
+            for i in 0..steps as u64 {
+                let tick = world.tick + i;
+                let p = Params {
+                    width: f.w,
+                    height: f.h,
+                    channels: f.channels,
+                    rule_count: self.rules_cache.len() as u32,
+                    seed_lo: world.seed as u32,
+                    seed_hi: (world.seed >> 32) as u32,
+                    tick_lo: tick as u32,
+                    tick_hi: (tick >> 32) as u32,
+                };
+                let at = (i * self.params_stride) as usize;
+                block[at..at + std::mem::size_of::<Params>()]
+                    .copy_from_slice(bytemuck::bytes_of(&p));
+            }
+            self.queue.write_buffer(&self.params_buf, 0, &block);
+
+            let pipeline = &self.pipelines[&halo];
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Primordia batch"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Primordia steps"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                let gx = f.w.div_ceil(TILE);
+                let gy = f.h.div_ceil(TILE);
+                for i in 0..steps {
+                    let off = (i as u64 * self.params_stride) as u32;
+                    pass.set_bind_group(0, &f.bind_groups[f.cur], &[off]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                    f.cur = 1 - f.cur;
+                }
+            }
+            let bytes = (f.cell_len * 4) as u64;
+            enc.copy_buffer_to_buffer(&f.state[f.cur], 0, &f.readback, 0, bytes);
+            let idx = self.queue.submit(Some(enc.finish()));
+            self.submits += 1;
+
+            let slice = f.readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            self.device
+                .poll(wgpu::Maintain::WaitForSubmissionIndex(idx));
+            let mapped = rx
+                .recv()
+                .map_err(|_| "GPU readback channel closed".to_string())
+                .and_then(|r| r.map_err(|e| format!("GPU readback failed: {e}")));
+            if let Err(e) = mapped {
+                self.check_health()?;
+                return Err(e);
+            }
+            {
+                let data = slice.get_mapped_range();
+                let vals: &[f32] = bytemuck::cast_slice(&data);
+                world.cells.copy_from_slice(vals);
+                self.mirror.clear();
+                self.mirror.extend_from_slice(vals);
+            }
+            f.readback.unmap();
+            self.readbacks += 1;
+            self.check_health()
+        }
+
+        /// Advance `world` by `steps` ticks on the GPU with the same semantics
+        /// as calling `World::step` repeatedly. Telemetry (motion/entropy) is
+        /// folded once per batch. Returns the number of ticks performed.
+        pub fn advance(&mut self, world: &mut World, steps: u32) -> Result<u32, String> {
+            self.check_health()?;
+            let mut done = 0;
+            while done < steps {
+                let halo = self.sync_in(world)?;
+                // Stop exactly on reseed boundaries so `seed_life` happens at
+                // the same tick and with the same RNG draw as on the CPU.
+                let to_boundary = 2400 - (world.tick % 2400) as u32;
+                let n = (steps - done).min(to_boundary).min(MAX_BATCH);
+                self.run_batch(world, n, halo)?;
+                world.tick += n as u64;
+                world.update_motion_memory_over(n);
+                if world.tick.is_multiple_of(2400) && !world.field_is_zero() {
+                    world.seed_life();
+                }
+                done += n;
+            }
+            Ok(done)
+        }
+
+        /// Drop the cached field (frees VRAM, keeps the device).
+        pub fn release_field(&mut self) {
+            self.field = None;
+            self.mirror = Vec::new();
+            self.rules_cache.clear();
+            self.taps_cache.clear();
+        }
+
+        pub fn resident_bytes(&self) -> u64 {
+            self.field.as_ref().map_or(0, |f| {
+                (f.cell_len * 12 + f.rule_cap * 32 + f.tap_cap * 16) as u64
+            })
+        }
     }
+
+    /// The compute shader. `{HALO}` is substituted per kernel reach.
+    const SHADER: &str = r#"
+const HALO: i32 = {HALO};
+const TS: i32 = 16;
+const TW: i32 = TS + 2 * HALO;
+const TILE_LEN: u32 = u32(TW * TW);
+
+struct Rule { src_ch: u32, to: u32, tap_start: u32, tap_count: u32, mu: f32, sigma: f32, weight: f32, pad: f32, }
+struct Tap { dx: i32, dy: i32, weight: f32, pad: f32, }
+struct Params { width: u32, height: u32, channels: u32, rule_count: u32, seed_lo: u32, seed_hi: u32, tick_lo: u32, tick_hi: u32, }
+
+@group(0) @binding(0) var<storage, read> cells: array<f32>;
+@group(0) @binding(1) var<storage, read_write> next_cells: array<f32>;
+@group(0) @binding(2) var<storage, read> rules: array<Rule>;
+@group(0) @binding(3) var<storage, read> taps: array<Tap>;
+@group(0) @binding(4) var<uniform> params: Params;
+
+var<workgroup> tile: array<f32, TILE_LEN>;
+
+// ---- 64-bit integer emulation (x = low word, y = high word) ----
+fn mul_wide(a: u32, b: u32) -> vec2<u32> {
+    let a0 = a & 0xFFFFu; let a1 = a >> 16u;
+    let b0 = b & 0xFFFFu; let b1 = b >> 16u;
+    let p00 = a0 * b0; let p01 = a0 * b1; let p10 = a1 * b0; let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    let lo = (p00 & 0xFFFFu) | (mid << 16u);
+    let hi = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+    return vec2<u32>(lo, hi);
+}
+fn mul64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let w = mul_wide(a.x, b.x);
+    return vec2<u32>(w.x, w.y + a.x * b.y + a.y * b.x);
+}
+fn shr64(a: vec2<u32>, s: u32) -> vec2<u32> {
+    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+fn noise(x: u32, y: u32, c: u32) -> f32 {
+    let K1 = vec2<u32>(0x7F4A7C15u, 0x9E3779B9u);
+    let K2 = vec2<u32>(0x1CE4E5B9u, 0xBF58476Du);
+    let K3 = vec2<u32>(0x133111EBu, 0x94D049BBu);
+    let K4 = vec2<u32>(0xAA35558Du, 0xD6E8FD9Du);
+    var n = vec2<u32>(params.seed_lo, params.seed_hi)
+        ^ mul64(vec2<u32>(params.tick_lo, params.tick_hi), K1)
+        ^ mul64(vec2<u32>(x, 0u), K2)
+        ^ mul64(vec2<u32>(y, 0u), K3)
+        ^ mul64(vec2<u32>(c, 0u), K4);
+    n = n ^ shr64(n, 30u);
+    n = mul64(n, K2);
+    n = n ^ shr64(n, 27u);
+    n = mul64(n, K3);
+    n = n ^ shr64(n, 31u);
+    let unit = clamp((f32(n.y) + f32(n.x) * 2.3283064365386963e-10) * 2.3283064365386963e-10, 0.0, 1.0);
+    return unit * 2.0 - 1.0;
 }
 
-#[cfg(feature = "gpu")]
-fn bind_entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
-}
-
-#[cfg(feature = "gpu")]
-const REAL_LENIA_WGSL: &str = r#"
-struct Rule {
-    src_ch: u32,
-    to: u32,
-    tap_start: u32,
-    tap_count: u32,
-    mu: f32,
-    sigma: f32,
-    weight: f32,
-    pad: f32,
-}
-
-struct Tap {
-    dx: i32,
-    dy: i32,
-    weight: f32,
-    pad: f32,
-}
-
-struct Params {
-    width: u32,
-    height: u32,
-    channels: u32,
-    len: u32,
-    rule_count: u32,
-    tap_count: u32,
-    pad0: u32,
-    pad1: u32,
-}
-
-@group(0) @binding(0)
-var<storage, read> cells: array<f32>;
-
-@group(0) @binding(1)
-var<storage, read_write> next_cells: array<f32>;
-
-@group(0) @binding(2)
-var<storage, read> rules: array<Rule>;
-
-@group(0) @binding(3)
-var<storage, read> taps: array<Tap>;
-
-@group(0) @binding(4)
-var<uniform> params: Params;
-
-fn wrap(v: i32, max_v: u32) -> u32 {
-    let m = i32(max_v);
-    return u32(((v % m) + m) % m);
-}
-
-fn idx(x: u32, y: u32, c: u32) -> u32 {
-    return ((y * params.width + x) * params.channels + c);
-}
+fn wrapi(v: i32, m: i32) -> i32 { return ((v % m) + m) % m; }
 
 fn bell(x: f32, mu: f32, sigma: f32) -> f32 {
     let d = x - mu;
     return exp(-(d * d) / (2.0 * sigma * sigma));
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = gid.x;
-    let y = gid.y;
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let w = i32(params.width);
+    let h = i32(params.height);
+    let C = params.channels;
+    let lx = i32(lid.x);
+    let ly = i32(lid.y);
+    let x = i32(wid.x) * TS + lx;
+    let y = i32(wid.y) * TS + ly;
+    let inside = x < w && y < h;
+    let ox = i32(wid.x) * TS - HALO;
+    let oy = i32(wid.y) * TS - HALO;
+    let lin = lid.y * 16u + lid.x;
+    let base = (ly + HALO) * TW + (lx + HALO);
 
-    if (x >= params.width || y >= params.height) {
-        return;
-    }
-
-    for (var c: u32 = 0u; c < params.channels; c = c + 1u) {
-        let out_i = idx(x, y, c);
-        let old = cells[out_i];
-        var delta = 0.0;
-
-        for (var r: u32 = 0u; r < params.rule_count; r = r + 1u) {
+    var delta: array<f32, 16>;
+    for (var r: u32 = 0u; r < params.rule_count; r = r + 1u) {
+        let src = rules[r].src_ch;
+        workgroupBarrier();
+        for (var i: u32 = lin; i < TILE_LEN; i = i + 256u) {
+            let gx = wrapi(ox + i32(i % u32(TW)), w);
+            let gy = wrapi(oy + i32(i / u32(TW)), h);
+            tile[i] = cells[(u32(gy) * params.width + u32(gx)) * C + src];
+        }
+        workgroupBarrier();
+        if (inside) {
             let rule = rules[r];
-
-            if (rule.to != c) {
-                continue;
-            }
-
             var conv = 0.0;
-
             for (var t: u32 = 0u; t < rule.tap_count; t = t + 1u) {
                 let tap = taps[rule.tap_start + t];
-
-                let sx = wrap(i32(x) + tap.dx, params.width);
-                let sy = wrap(i32(y) + tap.dy, params.height);
-                let source_i = idx(sx, sy, rule.src_ch);
-
-                conv = conv + cells[source_i] * tap.weight;
+                conv = conv + tile[base + tap.dy * TW + tap.dx] * tap.weight;
             }
-
-            let growth = bell(conv, rule.mu, rule.sigma) * 2.0 - 1.0;
-            delta = delta + growth * rule.weight;
+            delta[rule.to] = delta[rule.to] + (bell(conv, rule.mu, rule.sigma) * 2.0 - 1.0) * rule.weight;
         }
+    }
+    if (!inside) { return; }
 
-        next_cells[out_i] = clamp(old * 0.985 + delta * 0.035, 0.0, 1.0);
+    let ux = u32(x);
+    let uy = u32(y);
+    let up = u32(wrapi(y - 1, h));
+    let down = u32(wrapi(y + 1, h));
+    let left = u32(wrapi(x - 1, w));
+    let right = u32(wrapi(x + 1, w));
+    let W = params.width;
+    for (var c: u32 = 0u; c < C; c = c + 1u) {
+        let i = (uy * W + ux) * C + c;
+        let old = cells[i];
+        var lap = 0.0;
+        lap = lap + cells[(up * W + ux) * C + c];
+        lap = lap + cells[(down * W + ux) * C + c];
+        lap = lap + cells[(uy * W + left) * C + c];
+        lap = lap + cells[(uy * W + right) * C + c];
+        lap = lap - old * 4.0;
+        let pressure = old * old * 0.060;
+        let nz = noise(ux, uy, c) * 0.0007;
+        next_cells[i] = clamp(old + {DT} * delta[c] + lap * 0.007 + nz - pressure, 0.0, 1.0);
     }
 }
 "#;
 
-#[cfg(feature = "gpu")]
-pub struct RealLeniaGpuEngine {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
-    #[allow(dead_code)]
-    layout: wgpu::BindGroupLayout,
-    bind_group: wgpu::BindGroup,
-    cells_buffer: wgpu::Buffer,
-    next_buffer: wgpu::Buffer,
-    rules_buffer: wgpu::Buffer,
-    taps_buffer: wgpu::Buffer,
-    params_buffer: wgpu::Buffer,
-    readback_buffer: wgpu::Buffer,
-    width: u32,
-    height: u32,
-    channels: u32,
-    cell_len: usize,
-    rule_len: usize,
-    tap_len: usize,
+    /// Lightweight adapter probe (no device creation).
+    pub fn probe_gpu() -> GpuStatus {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+            ..Default::default()
+        });
+        match request_adapter(&instance) {
+            Some(adapter) => {
+                let info = adapter.get_info();
+                GpuStatus {
+                    enabled: true,
+                    available: true,
+                    compute_ok: false,
+                    adapter_name: info.name,
+                    backend: format!("{:?}", info.backend),
+                    note: "GPU adapter detected; engine starts on first use (press g).".into(),
+                }
+            }
+            None => GpuStatus {
+                enabled: true,
+                available: false,
+                compute_ok: false,
+                adapter_name: "none".into(),
+                backend: "unavailable".into(),
+                note: "GPU feature enabled, but no adapter found. Using Rayon CPU.".into(),
+            },
+        }
+    }
 }
 
-#[cfg(feature = "gpu")]
-impl RealLeniaGpuEngine {
-    pub fn new(
-        width: u32,
-        height: u32,
-        channels: u32,
-        cell_len: usize,
-        rule_len: usize,
-        tap_len: usize,
-    ) -> Result<Self, String> {
-        pollster::block_on(Self::new_async(
-            width, height, channels, cell_len, rule_len, tap_len,
-        ))
-    }
-
-    async fn new_async(
-        width: u32,
-        height: u32,
-        channels: u32,
-        cell_len: usize,
-        rule_len: usize,
-        tap_len: usize,
-    ) -> Result<Self, String> {
-        let instance = wgpu::Instance::default();
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-            .ok_or_else(|| "no GPU adapter found".to_string())?;
-
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("Primordia Persistent Real Lenia Device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
-                    memory_hints: wgpu::MemoryHints::Performance,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .map_err(|err| format!("request_device failed: {err:?}"))?;
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Primordia Persistent Real Lenia Shader"),
-            source: wgpu::ShaderSource::Wgsl(REAL_LENIA_WGSL.into()),
-        });
-
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Primordia Persistent Real Lenia Layout"),
-            entries: &[
-                storage_entry(0, true),
-                storage_entry(1, false),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Primordia Persistent Real Lenia Pipeline Layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Primordia Persistent Real Lenia Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        let cell_bytes = (cell_len * std::mem::size_of::<f32>()) as u64;
-        let rule_bytes = (rule_len.max(1) * std::mem::size_of::<GpuRuleData>()) as u64;
-        let tap_bytes = (tap_len.max(1) * std::mem::size_of::<GpuTapData>()) as u64;
-
-        let cells_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Persistent Cells"),
-            size: cell_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let next_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Persistent Next"),
-            size: cell_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        let rules_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Persistent Rules"),
-            size: rule_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let taps_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Persistent Taps"),
-            size: tap_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Persistent Params"),
-            size: (8 * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Primordia Persistent Readback"),
-            size: cell_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Primordia Persistent Real Lenia Bind Group"),
-            layout: &layout,
-            entries: &[
-                bind_entry(0, &cells_buffer),
-                bind_entry(1, &next_buffer),
-                bind_entry(2, &rules_buffer),
-                bind_entry(3, &taps_buffer),
-                bind_entry(4, &params_buffer),
-            ],
-        });
-
-        Ok(Self {
-            device,
-            queue,
-            pipeline,
-            layout,
-            bind_group,
-            cells_buffer,
-            next_buffer,
-            rules_buffer,
-            taps_buffer,
-            params_buffer,
-            readback_buffer,
-            width,
-            height,
-            channels,
-            cell_len,
-            rule_len,
-            tap_len,
-        })
-    }
-
-    pub fn matches(
-        &self,
-        width: u32,
-        height: u32,
-        channels: u32,
-        cell_len: usize,
-        rule_len: usize,
-        tap_len: usize,
-    ) -> bool {
-        self.width == width
-            && self.height == height
-            && self.channels == channels
-            && self.cell_len == cell_len
-            && self.rule_len == rule_len
-            && self.tap_len == tap_len
-    }
-
-    pub fn step(
-        &mut self,
-        cells: &[f32],
-        rules: &[GpuRuleData],
-        taps: &[GpuTapData],
-    ) -> Result<Vec<f32>, String> {
-        if cells.len() != self.cell_len {
-            return Err(format!(
-                "cell length mismatch: got {}, expected {}",
-                cells.len(),
-                self.cell_len
-            ));
-        }
-
-        let params = [
-            self.width,
-            self.height,
-            self.channels,
-            self.cell_len as u32,
-            rules.len() as u32,
-            taps.len() as u32,
-            0,
-            0,
-        ];
-
-        self.queue
-            .write_buffer(&self.cells_buffer, 0, bytemuck::cast_slice(cells));
-        self.queue
-            .write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&params));
-
-        if !rules.is_empty() {
-            self.queue
-                .write_buffer(&self.rules_buffer, 0, bytemuck::cast_slice(rules));
-        }
-
-        if !taps.is_empty() {
-            self.queue
-                .write_buffer(&self.taps_buffer, 0, bytemuck::cast_slice(taps));
-        }
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Primordia Persistent Real Lenia Encoder"),
-            });
-
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Primordia Persistent Real Lenia Pass"),
-                timestamp_writes: None,
-            });
-
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.dispatch_workgroups((self.width + 7) / 8, (self.height + 7) / 8, 1);
-        }
-
-        let byte_size = (self.cell_len * std::mem::size_of::<f32>()) as u64;
-        encoder.copy_buffer_to_buffer(&self.next_buffer, 0, &self.readback_buffer, 0, byte_size);
-
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = self.readback_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-
-        self.device.poll(wgpu::Maintain::Wait);
-
-        receiver
-            .recv()
-            .map_err(|err| format!("GPU readback receive failed: {err:?}"))?
-            .map_err(|err| format!("GPU readback map failed: {err:?}"))?;
-
-        let mapped = slice.get_mapped_range();
-        let values = bytemuck::cast_slice::<u8, f32>(&mapped).to_vec();
-
-        drop(mapped);
-        self.readback_buffer.unmap();
-
-        Ok(values)
-    }
+#[cfg(not(feature = "gpu"))]
+pub fn probe_gpu() -> GpuStatus {
+    GpuStatus::disabled()
 }

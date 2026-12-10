@@ -443,6 +443,27 @@ impl World {
         self.refresh_motion_baseline();
     }
 
+    /// Independent copy of the full simulation state (diagnostics/benchmarks).
+    pub fn clone_for_diagnose(&self) -> Self {
+        Self {
+            seed: self.seed,
+            tick: self.tick,
+            w: self.w,
+            h: self.h,
+            channels: self.channels,
+            base_rules: self.base_rules,
+            radius: self.radius,
+            cells: self.cells.clone(),
+            next: self.next.clone(),
+            rules: self.rules.clone(),
+            rng: self.rng.clone(),
+            last_center_x: self.last_center_x,
+            last_center_y: self.last_center_y,
+            motion_score: self.motion_score,
+            entropy_score: self.entropy_score,
+        }
+    }
+
     pub fn idx(&self, x: usize, y: usize, c: usize) -> usize {
         (y * self.w + x) * self.channels + c
     }
@@ -737,6 +758,15 @@ impl World {
     }
 
     pub fn update_motion_memory(&mut self) {
+        self.update_motion_memory_over(1);
+    }
+
+    /// Fold telemetry after `steps` ticks were simulated at once (GPU
+    /// batches). `steps == 1` is bit-identical to the per-tick update; larger
+    /// values apply the closed form of `steps` EMA updates with the average
+    /// per-tick displacement.
+    pub fn update_motion_memory_over(&mut self, steps: u32) {
+        let steps = steps.max(1);
         // Single fused pass: zero test, center of mass and entropy counts.
         let w = self.w;
         let channels = self.channels;
@@ -780,9 +810,16 @@ impl World {
 
         let dx = (cx - self.last_center_x).abs();
         let dy = (cy - self.last_center_y).abs();
-        let raw_motion = ((dx * dx + dy * dy).sqrt() / self.w.max(self.h) as f32) * 20.0;
+        let raw_motion =
+            ((dx * dx + dy * dy).sqrt() / self.w.max(self.h) as f32) * 20.0 / steps as f32;
 
-        self.motion_score = self.motion_score * 0.985 + raw_motion.clamp(0.0, 1.0) * 0.015;
+        let (keep, take) = if steps == 1 {
+            (0.985, 0.015)
+        } else {
+            let keep = 0.985f32.powi(steps as i32);
+            (keep, 1.0 - keep)
+        };
+        self.motion_score = self.motion_score * keep + raw_motion.clamp(0.0, 1.0) * take;
         self.last_center_x = cx;
         self.last_center_y = cy;
 
@@ -796,7 +833,7 @@ impl World {
         let not_dead = (1.0 - dead_ratio * 0.85).clamp(0.0, 1.0);
 
         let raw_entropy = (lively * 0.45 + not_saturated * 0.35 + not_dead * 0.20).clamp(0.0, 1.0);
-        self.entropy_score = self.entropy_score * 0.985 + raw_entropy * 0.015;
+        self.entropy_score = self.entropy_score * keep + raw_entropy * take;
     }
 
     #[cfg(test)]

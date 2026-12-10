@@ -8,6 +8,7 @@ pub mod census;
 pub mod chronicle;
 pub mod classic_lenia;
 pub mod cli;
+pub mod diagnose;
 pub mod genome;
 pub mod gpu;
 pub mod headless;
