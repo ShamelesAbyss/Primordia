@@ -1,44 +1,42 @@
+<div align="center">
+
+<img src="assets/brand/primordia-hero.svg" alt="PRIMORDIA — Infinite artificial life. A new universe emerges every launch." width="100%"/>
+
 # Primordia
 
-[![CI](https://github.com/ShamelesAbyss/Primordia/actions/workflows/ci.yml/badge.svg)](https://github.com/ShamelesAbyss/Primordia/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
+**An artificial-life observatory inside your terminal.**
 
-**Infinite artificial life in your terminal.**
+[![Release](https://img.shields.io/github/v/release/ShamelesAbyss/Primordia?style=flat-square&color=c77dff&label=release)](https://github.com/ShamelesAbyss/Primordia/releases/latest)
+[![CI](https://github.com/ShamelesAbyss/Primordia/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ShamelesAbyss/Primordia/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-native-63d8ff?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT-9bf870?style=flat-square)](LICENSE.md)
+[![WGPU](https://img.shields.io/badge/WGPU-optional-c77dff?style=flat-square)](docs/GPU.md)
+[![Interface](https://img.shields.io/badge/interface-terminal-ffcc66?style=flat-square)](#the-observatory)
 
-Every launch is an expedition into an unknown mathematical universe. Primordia
-rolls a fresh set of physical laws (a 13-channel continuous cellular automaton
-in the [Lenia](https://github.com/Chakazul/Lenia) family) and drops a few
-clouds of primordial matter into a toroidal sea. What happens next is up to the
-equations: soft-bodied gliders, pulsing reefs, predator rings, blooms that
-swallow the world, or nothing at all. When a universe dies, Primordia
-remembers what worked, breeds the survivors and tries again.
+[Explore](#the-observatory) · [Run](#get-primordia) · [Controls](#controls) · [GPU](#gpu-compute) · [Research](#headless-laboratory) · [Architecture](#under-the-membrane) · [Docs](#documentation)
 
-No GPU, no Python, no assets. One Rust binary, a terminal and a seed.
+</div>
 
-```
-cargo run --release
-```
+**Life without sprites. Evolution without a script. A universe without a predefined outcome.**
 
----
+Primordia is a native Rust reinterpretation of [Lenia](https://github.com/Chakazul/Lenia): thirteen interacting continuous fields, procedurally sculpted kernels and a toroidal habitat where mathematical structures can emerge, move, fragment and disappear. Observe a new universe, intervene in its field, preserve its genome, and let earlier discoveries influence future runs.
 
-## Contents
+There is no desktop shell, browser engine, Python runtime or required GPU. The observatory is a single terminal program. Its complexity belongs to the universe inside it.
 
-- [Quick start](#quick-start)
-- [Headless mode](#headless-mode)
-- [Key bindings](#key-bindings)
-- [What's inside](#whats-inside)
-- [Saves](#saves)
-- [Build features](#build-features)
-- [Performance](#performance)
-- [Testing](#testing)
-- [Documentation](#documentation)
-- [Lineage & attribution](#lineage--attribution)
-- [License](#license)
+*The banner is original conceptual artwork, not a captured simulation frame.*
 
-## Quick start
+<p align="center"><img src="assets/brand/primordia-divider.svg" alt="" width="100%"/></p>
 
-You need a stable Rust toolchain ([rustup.rs](https://rustup.rs)). There is
-nothing else to set up.
+## Get Primordia
+
+| Distribution | Availability |
+|---|---|
+| Windows x86_64 | [Release ZIP](https://github.com/ShamelesAbyss/Primordia/releases/latest) |
+| Linux x86_64 | [Release archive](https://github.com/ShamelesAbyss/Primordia/releases/latest) |
+| macOS Intel / Apple Silicon | [Release archives](https://github.com/ShamelesAbyss/Primordia/releases/latest) |
+| Android / Termux | CPU source-build target; no packaged APK or Android CI validation claimed |
+
+Release assets include SHA-256 checksums. The standard source build needs a [Rust toolchain](https://rustup.rs/).
 
 ```sh
 git clone https://github.com/ShamelesAbyss/Primordia
@@ -46,218 +44,192 @@ cd Primordia
 cargo run --release
 ```
 
-A universe is fully determined by its 64-bit seed. To revisit one:
+Revisit the initial conditions of a seeded universe:
 
 ```sh
 cargo run --release -- --seed 0xC0FFEE
 ```
 
-Prebuilt binaries for Linux (x86_64), macOS (Apple Silicon and Intel) and
-Windows (x86_64) are attached to each
-[GitHub release](https://github.com/ShamelesAbyss/Primordia/releases).
+Interactive runs can also be influenced by the saved Chronicle, terminal dimensions and your interventions. For controlled comparisons, use headless mode with a fixed seed, size and tick count.
 
-A terminal of at least about 140×85 cells shows the whole 132×72 habitat.
-Truecolor terminals look best.
-
-## Headless mode
-
-Primordia can run without a UI. This is useful for scripting, for sweeping
-seeds and for CI. The same seed always produces the same universe, bit for bit.
+<details>
+<summary>Android / Termux source-build instructions</summary>
 
 ```sh
-# One human-readable summary after 600 ticks
-primordia --headless --seed 42
-
-# JSON report (one object per line), every 100 ticks, on a custom field
-primordia --headless --seed 0x2a --ticks 1000 --size 200x120 --every 100 --json
+pkg update
+pkg install rust git
+git clone https://github.com/ShamelesAbyss/Primordia
+cd Primordia
+cargo run --release
 ```
 
-```
-USAGE:
-    primordia [OPTIONS]
+Use the default CPU build. These are source-build instructions, not a claim of verified compatibility on every Android device. A truecolor terminal and a landscape or expanded viewport are helpful; the renderer adapts to the available terminal area.
 
-OPTIONS:
-    -s, --seed <SEED>      Universe seed (decimal or 0x-prefixed hex). Same seed, same universe.
-        --headless         Simulate without the terminal UI and print a report
-    -t, --ticks <N>        Ticks to simulate in headless mode [default: 600]
-        --size <WxH>       Field size for headless mode [default: 132x72]
-        --json             Headless report as JSON
-        --every <N>        Headless: print a report every N ticks
-    -h, --help             Print this help
-    -V, --version          Print version
-```
+</details>
 
-A JSON report has these fields:
+<p align="center"><img src="assets/brand/primordia-divider.svg" alt="" width="100%"/></p>
 
-| field | meaning |
+## The observatory
+
+| View | What it reveals |
 |---|---|
-| `seed`, `tick`, `width`, `height` | which universe, and when |
-| `channels`, `rules`, `kernel_radius` | the shape of its physics |
-| `mass`, `channel_masses[]` | mean density overall and per channel |
-| `visible_cells` | cells where some channel is at least 0.008 |
-| `motion`, `entropy` | smoothed liveliness scores in `[0, 1]` |
-| `score` | the fitness Primordia uses to decide what to remember |
-| `ticks_per_second` | wall-clock throughput (the only non-deterministic field) |
+| Glyph | Traditional terminal-cell rendering |
+| Hi-res | Unicode half-blocks for finer spatial detail |
+| Braille | Subcell geometry and delicate field structures |
+| Heat | Density and activity expressed as color |
 
-Bad arguments print an error to stderr and exit with status `2`.
+The interface includes seed-derived palettes, motion trails, relief and bloom lighting, a deep-sea backdrop, truecolor/256-color output, live telemetry and a mouse-controlled brush. Use `v` to change views and `P` to change palettes. Press `p` to export an ANSI snapshot and a PPM field image.
 
-## Key bindings
+### Explore, intervene, remember
 
-<!--
-  TODO(root): finalize this section once the UI branch lands.
-  Planned additions from the UI agent: v, space, ., +, -, mouse paint, t, ?, p, P, T.
-  Keep the table format; group by "Simulation", "Evolution", "View".
--->
-
-| key | action |
+| System | Function |
 |---|---|
-| `q` / `Esc` | quit (autosaves chronicle, bestiary and notable genomes) |
-| `s` | save the current genome to the vault |
-| `r` | rebirth: record this universe, then roll a new one (memory-biased) |
-| `l` / `L` | load a random / the best saved genome |
-| `m` | mutate the current universe in place |
-| `n` | spawn a mutated child of the best saved genome |
-| `b` / `B` | breed the best two / a random pair of saved genomes |
-| `g` | toggle CPU / GPU engine (`--features gpu` builds) |
-| `G` | GPU detail: auto / 1x / 2x / 3x finer simulation grid |
-| *TODO* | `v`, `space`, `.`, `+`/`-`, mouse paint, `t`, `?`, `p`, `P`, `T` |
+| **Genesis** | A seed generates an interacting continuous field and its kernel rules. |
+| **Evolution** | Save, mutate and crossbreed world genomes; retain parentage and generation. |
+| **Chronicle** | Remember noteworthy runs and bias future universe generation. |
+| **Bestiary** | Promote notable runs into named, ranked discovery records. |
+| **Census** | Segment toroidal fields, track organism candidates and measure morphology, motion and diversity. |
+| **Naturalist** | Classify observed specimens by fingerprints and build a persistent taxonomy with portraits and Markdown export. |
 
-## What's inside
+Census and Naturalist are available as library modules; the current interactive and headless entry points do not expose their complete workflows. These are computational classifications, not evidence of biological life. Flow Lenia, evolving cosmic laws and multiverse-level selection are research directions, not shipped physics modes.
 
-**Multi-channel Lenia engine.** 13 interacting chemical channels on a torus.
-Each universe draws 4 to 24 cross-channel rules plus one self-rule per channel.
-Every rule has its own procedurally sculpted kernel (radius 4 to 8, chosen from
-six archetypes: *Orbium, Manta, Medusa, Reef, Spiral, Predator*) and a Gaussian
-growth curve. Add diffusion, a crowding pressure term and a whisper of
-deterministic noise, and the result is a different ecology on every launch.
-The engine is row-parallel (rayon) and auto-vectorized. See
-[docs/MATH.md](docs/MATH.md).
+### Controls
 
-**Classic Lenia reference.** `primordia::classic_lenia` is a faithful
-single-channel Lenia implementation (exponential, polynomial and step shells,
-multi-peak kernels). It ships with Bert Chan's canonical *Orbium unicaudatus*
-pattern, and a test checks it glides as a stable soliton.
+| Key | Action |
+|---|---|
+| `q` / `Esc` | Save and quit |
+| `s` / `r` | Save genome and chronicle / rebirth a universe |
+| `l` / `L` | Load a random / best saved genome |
+| `m` / `n` | Mutate current / best genome |
+| `b` / `B` | Breed best two / random two genomes |
+| `Space` / `.` | Pause or resume / single step while paused |
+| `+` / `-` | Adjust speed (0.25× to 8×) |
+| `v` / `P` | Cycle render mode / palette |
+| `T` / `x` / `D` | Motion trails / relief and bloom / deep-sea backdrop |
+| `C` / `t` | Truecolor or 256-color / telemetry |
+| `p` | Export ANSI and PPM snapshot |
+| `g` / `G` | Toggle CPU/GPU / cycle GPU detail |
+| Left / right drag | Paint / erase life |
+| Mouse wheel / `[` `]` | Brush size |
+| `1`–`9`, `0` / `c` | Select / cycle brush channel |
+| `?` / `h` | Help |
 
-**Census.** `primordia::census` is a microscope that turns the continuous field
-into discrete organisms. It does torus-aware connected-component labeling with
-an Otsu threshold, then measures each organism: mass, centroid, radius of
-gyration, eccentricity, orientation, compactness and channel composition. It
-tracks identities across frames, with velocity, age, birth, death, fission and
-fusion, and computes population diversity (Shannon entropy over species).
-<!-- TODO(root): census is merged as a library module; update once it is surfaced in the UI / headless report. -->
+<p align="center"><img src="assets/brand/primordia-divider.svg" alt="" width="100%"/></p>
 
-**Memory and evolution.** Primordia learns across runs:
-- The **chronicle** keeps rolling statistics of past universes. After a few
-  good runs it nudges new universes toward the parameters that thrived.
-- The **genome vault** stores full genomes (rules, kernels and optionally the
-  body) with lineage (`parent_id`, `co_parent_id`, `generation`, branch
-  label). It supports mutation and two-parent breeding.
-- The **bestiary** promotes remarkable universes to named species, for example
-  *"Abyssal Orbium Prime"*, with morphology, rarity and tags.
-- **Extinction recovery** reinjects a mutated or hybrid genome from the vault
-  when a universe stays extinct for 1000 ticks.
-  <!-- TODO(root): World::is_extinct() requires an exactly-zero field, but the
-  noise term and negative-weight rules regrow life from vacuum, so in practice
-  this almost never fires. See docs/MATH.md "Vacuum is not stable". -->
+## GPU compute
 
-**Field guide.** <!-- TODO(root): field guide (in-app species reference) not yet merged; describe here. -->
-
-**Cosmos physics laws.** <!-- TODO(root): cosmos branch not yet merged; describe the per-universe physical laws here. -->
-
-**Multiverse evolution.** <!-- TODO(root): multiverse branch not yet merged; describe parallel-universe evolution here. -->
-
-**Flow Lenia physics.** <!-- TODO(root): Flow Lenia (mass-conservative, Plantec et al. 2022) not yet merged; describe here. -->
-
-## Saves
-
-All persistent state lives in `saves/`, relative to the working directory.
-It is created on first save and is git-ignored. Every file is written
-atomically (temp file, fsync, rename), so a crash cannot leave a half-written
-index.
-
-```
-saves/
-├── chronicle.json            # run history: recent 128 runs, best 32, rolling averages
-├── genomes/
-│   ├── index.json            # vault index (≤ 512 genomes, sorted by score)
-│   └── genome-<reason>-<n>-<hex>-t<tick>.json   # one full genome (+ optional body)
-└── bestiary/
-    ├── index.json            # discovered species (≤ 256, sorted by score)
-    └── <species-slug>-<n>-<hex>.json            # one species record
-```
-
-- When the vault or bestiary is full, the lowest-scoring entries are evicted
-  and their files deleted.
-- If an index is unreadable (corrupt or from an incompatible version), it is
-  renamed to `index.json.corrupt-<unix-time>` rather than overwritten. Your
-  history is never silently discarded.
-- Older save formats load transparently; fields added later default sensibly.
-- To start from scratch, delete `saves/`.
-
-## Build features
-
-| feature | default | what it does |
-|---|---|---|
-| `cpu` | yes | Rayon multi-threaded CPU engine |
-| `gpu` | no (yes in release binaries) | `wgpu` compute backend: resident state, batched ticks, CPU-exact math, detail mode. Toggle with `g`, detail with `G` |
+**v0.3.0** replaces the earlier experimental GPU path with a persistent WGPU device, resident ping-pong state, cached pipelines and batched simulation ticks. The implementation includes resource limits, error handling and CPU fallback. Release builds include GPU support; source builds opt in.
 
 ```sh
 cargo run --release --features gpu
-cargo run --release --features gpu -- --gpu-diagnose   # adapter, CPU==GPU check, benchmarks
 ```
 
-Without a usable adapter, or if the GPU measures slower than the CPU, the
-GPU build stays on the CPU engine. See [docs/GPU.md](docs/GPU.md).
+Press lowercase `g` to toggle GPU execution. Uppercase `G` cycles automatic or 1×/2×/3× detail. At 1× the GPU can fall back to CPU if slower; pressing `g` again can force it. Detail mode refines the simulation grid rather than pretending more terminal characters alone make the physics more detailed. Higher detail has a substantial computational cost.
+
+Before extended GPU runs, diagnose your device:
+
+```sh
+cargo run --release --features gpu -- --gpu-diagnose
+```
+
+The diagnostic reports the adapter, CPU/GPU numerical comparison and measured throughput. GPU parity tests are run in CI on Mesa lavapipe, not a guarantee of stability or speed on every physical GPU. If your system becomes unstable, use the default CPU build and report the diagnostic output.
+
+See [GPU design, detail scaling and environment options](docs/GPU.md).
 
 ## Performance
 
-`World::step` was rewritten around a channel-planar, periodically padded copy
-of the field. Each rule's convolution becomes contiguous, auto-vectorized
-row sweeps, with no per-tap modulo and no per-cell allocation.
+<img src="assets/brand/primordia-performance.svg" alt="Historical CPU throughput: 8.5 versus 165 ticks per second, approximately 19.4 times faster, on the documented 132 by 72 by 13 workload." width="100%"/>
 
-| build, 132×72×13 | ticks / second |
-|---|---|
-| before (per-cell gather) | ~8.5 |
-| after (padded row-wise SAXPY) | ~165 |
-
-These are approximate. Throughput depends on the universe (rule count and
-kernel radius vary per seed) and on core count. The interactive UI is paced at
-about 30 ticks/s; headless mode runs flat out. A regression guard asserts a
-median of at least 60 ticks/s in release:
+These are the historical figures recorded in the [changelog](CHANGELOG.md): a 132×72×13 world went from about 8.5 to 165 ticks/s after replacing per-cell gather convolution with padded, channel-planar row sweeps. Hardware, seed, rules and kernel radius affect throughput. The interactive target is approximately 30 ticks/s at normal speed; headless mode runs without that display pacing.
 
 ```sh
 cargo test --release --test perf -- --ignored --nocapture
 ```
 
-## Testing
+<p align="center"><img src="assets/brand/primordia-divider.svg" alt="" width="100%"/></p>
+
+## Headless laboratory
+
+Run controlled experiments without a terminal UI. Compare identical initial conditions, generate machine-readable reports or benchmark simulation throughput without rendering. The default headless path does not write to the interactive save archive.
 
 ```sh
-cargo test                      # unit + integration tests
-cargo test --release            # same, optimized (includes census timing checks)
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+cargo run --release -- --headless --seed 42 --ticks 100 --json
+cargo run --release -- --headless --seed 42 --size 200x120 --ticks 1000 --every 100 --json
 ```
 
-The suite covers:
-- deterministic headless runs (bitwise-identical fields per seed);
-- field bounds and finiteness;
-- CLI behavior and exit codes;
-- save round-trips, backward compatibility, atomic writes and pruning;
-- the classic Lenia math, including an Orbium soliton check;
-- the optimized engine against the original reference implementation;
-- census segmentation and tracking.
+Compare the CPU and GPU on the same workload:
 
-CI runs fmt, clippy and tests on Linux, macOS and Windows, plus a `gpu`
-feature check and the release perf guard. Tagging `v*` builds and publishes
-release archives.
+```sh
+cargo run --release -- --headless --seed 42 --size 132x72 --ticks 600 --json
+cargo run --release --features gpu -- --headless --gpu --seed 42 --size 132x72 --ticks 600 --json
+```
+
+Reports contain seed, tick, dimensions, channel/rule counts, kernel radius, mass, channel masses, visible cells, motion, entropy, fitness score and throughput. CPU seed-based runs are tested for deterministic behavior; floating-point GPU results are checked within tolerance, not promised bitwise identical.
+
+Run `cargo run --release -- --help` for the complete command-line reference.
+
+<p align="center"><img src="assets/brand/primordia-divider.svg" alt="" width="100%"/></p>
+
+## Under the membrane
+
+Primordia's main engine operates on 13 channels with 4–24 base interaction rules plus one self-rule per channel. Kernels are procedurally shaped from Orbium, Manta, Medusa, Reef, Spiral and Predator archetypes. The growth function combines convolution-driven updates with diffusion, crowding pressure and deterministic noise.
+
+```text
+                     PRIMORDIA
+                         |
+                 Seed / genome vault
+                         |
+                13-channel world field
+                    /           \
+             CPU / Rayon       GPU / WGPU
+                    \           /
+                     Simulation
+                 /       |       \
+          Terminal    Headless    Analysis library
+          renderer     reports    Census / Naturalist
+                 \
+               Chronicle / Bestiary
+```
+
+| Module | Responsibility |
+|---|---|
+| [world](src/world.rs) | Seeded universes, kernels, field evolution, telemetry |
+| [classic_lenia](src/classic_lenia.rs) | Single-channel reference and canonical Orbium |
+| [gpu](src/gpu.rs) / [detail](src/detail.rs) | WGPU compute and fine-grid refinement |
+| [ui](src/ui) | Render modes, palettes, brushes, export, help |
+| [genome](src/genome.rs) / [chronicle](src/chronicle.rs) / [bestiary](src/bestiary.rs) | Evolutionary archives |
+| [census](src/census.rs) / [naturalist](src/naturalist) | Morphometry, tracking and taxonomy libraries |
+| [cli](src/cli.rs) / [headless](src/headless.rs) / [diagnose](src/diagnose.rs) | Entry points for experiments and diagnostics |
+
+### Evolutionary memory
+
+Interactive persistence is stored under `saves/` in the working directory. The Chronicle retains recent and best runs, the genome vault retains up to 512 ranked genomes, and the Bestiary retains up to 256 discovery entries. Writes use atomic replacement and corrupt indices are quarantined. Back up this directory before deleting or moving it.
+
+Known mathematical limitations: vacuum can regrow under the current update rules, making extinction recovery uncommon; mutation/breeding can discard inhibitory kernel taps. See [the mathematics](docs/MATH.md) and [changelog](CHANGELOG.md) for details.
+
+## Validation
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo test --release
+cargo test --features gpu
+```
+
+The repository includes deterministic CPU tests, reference Lenia checks, genome and persistence tests, census tests, GPU parity tests and a release throughput guard. CI covers Linux, macOS and Windows. Tests and workflow status are linked above; this documentation refresh does not claim a new hardware benchmark or release.
 
 ## Documentation
 
-- [docs/MATH.md](docs/MATH.md): the update equations as implemented, classic
-  Lenia, and the census mathematics.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): module map, data flow and
-  persistence.
-- [CHANGELOG.md](CHANGELOG.md)
+| Reference | Contents |
+|---|---|
+| [Mathematical foundations](docs/MATH.md) | Field equations, classical Lenia, census metrics and limitations |
+| [Architecture](docs/ARCHITECTURE.md) | Module boundaries, persistence and data flow |
+| [GPU engineering](docs/GPU.md) | Resident state, parity, detail mode and diagnostics |
+| [Changelog](CHANGELOG.md) | Version history and known issues |
+| [Visual identity](docs/BRAND.md) | Logo, colors, art direction and asset usage |
+
+<p align="center"><img src="assets/brand/primordia-divider.svg" alt="" width="100%"/></p>
 
 ## Lineage & attribution
 
@@ -294,6 +266,27 @@ and Stephan Rafler's *SmoothLife* (2011), which Lenia builds on.
 
 ## License
 
-MIT. See [LICENSE.md](LICENSE.md). The license text and Bert Chan's original
-copyright notice are retained from the upstream Lenia project, as the MIT
-license requires.
+[MIT](LICENSE.md). Bert Chan's original copyright and license notice are retained unchanged.
+
+<p align="center"><img src="assets/brand/primordia-divider.svg" alt="" width="100%"/></p>
+
+### In Loving Memory of Ashlan Haley Rapponotti
+
+*June 21, 2003 – November 13, 2026*
+
+For the beautiful woman who listened to my passions, believed in me, and made my world a happier place simply by being part of it.
+
+Every creation, every discovery, and every milestone reached carries a piece of my heart dedicated to you.
+
+**Forever loved. Forever missed. Forever remembered.** 💜
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/primordia-logo-light.svg"/>
+  <img src="assets/brand/primordia-logo-dark.svg" alt="Primordia — The mathematics of life" width="360"/>
+</picture>
+
+*Every universe is an experiment. Every discovery is a beginning.*
+
+</div>
