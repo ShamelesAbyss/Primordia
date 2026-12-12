@@ -101,3 +101,25 @@ These are successive engineering and research results, not premade
 organism behaviors. Hardware-specific acceleration, GPU Atlas/replay and
 long-term open-ended evolution remain incomplete. The 0.4.0 candidate is
 for review, not a published release. See the [Windows acceptance procedure](APOTHEOSIS-ACCEPTANCE.md).
+
+### Extended qualification (Linux x86-64, software Vulkan)
+
+- CPU Lenia: seed 7, 48×32, 5,100 steps, compared uninterrupted to
+  2,350 + 2,750 after saving and reopening. Both final checkpoint files
+  were byte-identical: SHA-256
+  `1faec478f2cb1a8c515676f798debfa1a68a5ffcbc5c55d0a89beb1e5d48c488`.
+- Tidal Lens: seed 7, 48×32, 20,000 steps; final mass residual
+  2.13×10⁻¹⁴, minimum density 0.00012775.
+- Resident desktop: seed 7, 48×24, Rapid, actual X11 window advanced to
+  tick 2,463 before a clean Escape exit. It crossed the tick-2,400
+  reseed with exactly two CPU-to-GPU uploads and one readback in total.
+  Over 44 seconds of samples the app process RSS ranged from 72,436
+  to 72,708 KiB. This short software run is not a memory-leak proof or
+  a benchmark for an NVIDIA adapter. A second native test resized the
+  paused resident window to 480×300, 1190×830 and 500×850, preserving
+  tick and transfer counts while rendering each size.
+
+The source verification gates require a real adapter rather than treating
+an unavailable GPU as a passing parity test. The package workflow also
+pins the tested Rust toolchain and resolves the exact review commit rather
+than packaging GitHub's temporary pull-request merge ref.

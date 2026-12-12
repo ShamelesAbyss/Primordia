@@ -3,7 +3,8 @@
 1. Verify the ZIP and standalone executable against `SHA256SUMS.txt`.
    In PowerShell use `Get-FileHash -Algorithm SHA256 <path>`, then run
    `.\primordia.exe --version`; the candidate should identify as 0.4.0.
-2. Open `.\primordia.exe --desktop --seed 7 --size 132x72`.
+2. Double-click `Open-Darkfield.cmd` in the portable folder. To repeat
+   the seeded check, run `.\primordia.exe --desktop --seed 7 --size 132x72`.
    Pause with **Space**, advance exactly once with **N**, switch to the grid
    with **L** and to Lumen Veil with **O**. Try zoom, pan and cell selection.
 3. Open a fresh desktop world with `--atlas-out observation.json`. Press **C**

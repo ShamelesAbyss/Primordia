@@ -88,6 +88,9 @@ jobs:
           $name = "$env:BIN-$env:TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/$env:BIN.exe" "dist/$name/"
+          if ($env:TAG -eq 'v0.4.0') {
+            Copy-Item tools/open-darkfield.cmd "dist/$name/Open-Darkfield.cmd"
+          }
           foreach ($file in @('README.md', 'LICENSE.md')) {
             cmd.exe /d /c "git cat-file blob HEAD:$file > dist\$name\$file"
             if ($LASTEXITCODE -ne 0) { throw "Could not unpack canonical $file" }

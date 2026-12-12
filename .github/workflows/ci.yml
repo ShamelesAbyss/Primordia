@@ -24,33 +24,41 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.97.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: rustfmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
       - name: perf guard (release, >= 60 tps at 132x72)
         if: runner.os == 'Linux'
-        run: cargo test --release --test perf -- --ignored --nocapture
+        run: cargo test --release --locked --test perf -- --ignored --nocapture
 
   gpu-check:
     name: gpu (clippy + lavapipe parity)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.97.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: gpu
       - name: cargo clippy (gpu)
-        run: cargo clippy --all-targets --features gpu -- -D warnings
+        run: cargo clippy --locked --all-targets --features gpu -- -D warnings
       - name: GPU parity tests (Mesa lavapipe software Vulkan)
         env:
           WGPU_BACKEND: vulkan
@@ -60,4 +68,4 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1
           cargo test --release --locked --features gpu --test gpu_parity -- --nocapture --test-threads=1
-          cargo run --release --features gpu -- --gpu-diagnose --size 48x32 --ticks 60
+          cargo run --release --locked --features gpu -- --gpu-diagnose --size 48x32 --ticks 60

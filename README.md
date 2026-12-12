@@ -11,7 +11,7 @@
 [![Rust](https://img.shields.io/badge/Rust-native-63d8ff?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT-9bf870?style=flat-square)](LICENSE.md)
 [![WGPU](https://img.shields.io/badge/WGPU-optional-c77dff?style=flat-square)](docs/GPU.md)
-[![Interface](https://img.shields.io/badge/interface-terminal-ffcc66?style=flat-square)](#the-observatory)
+[![Interface](https://img.shields.io/badge/interface-desktop%20%2B%20terminal-ffcc66?style=flat-square)](#the-observatory)
 
 [Explore](#the-observatory) · [Run](#get-primordia) · [Controls](#controls) · [GPU](#gpu-compute) · [Research](#headless-laboratory) · [Architecture](#under-the-membrane) · [Docs](#documentation)
 
