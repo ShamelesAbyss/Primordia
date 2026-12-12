@@ -242,6 +242,12 @@ pub fn save_new(path: &Path, world: &World) -> Result<()> {
     validate_dimensions(world.w, world.h)?;
     let candidate = ReplayV1::capture(world);
     candidate.validate()?;
+    write_new_json(path, &candidate)
+}
+
+/// Shared no-clobber writer for bounded world and observation records.
+pub(crate) fn write_new_json(path: &Path, document: &impl Serialize) -> Result<()> {
+    ensure!(path.file_name().is_some(), "output path must name a file");
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -249,7 +255,7 @@ pub fn save_new(path: &Path, world: &World) -> Result<()> {
     let (pending, mut file) = Pending::new(parent)?;
     {
         let mut buf = BufWriter::new(&mut file);
-        serde_json::to_writer(&mut buf, &candidate).context("encode checkpoint JSON")?;
+        serde_json::to_writer(&mut buf, document).context("encode Primordia JSON")?;
         buf.write_all(b"\n")?;
         buf.flush()?;
     }
@@ -261,7 +267,7 @@ pub fn save_new(path: &Path, world: &World) -> Result<()> {
     drop(file);
     fs::hard_link(&pending.0, path).with_context(|| {
         format!(
-            "publish new checkpoint {} (existing files are never overwritten)",
+            "publish new file {} (existing files are never overwritten)",
             path.display()
         )
     })?;

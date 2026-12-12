@@ -27,7 +27,7 @@ timeout 45s "$bin" --desktop --tidal --seed 7 --size 132x72 --frames 12 > "$out/
 }
 grep -Eq 'frames=12 ticks=[1-9][0-9]* seed=0x7 field=132x72 model=tidal-lens' "$out/tidal-presentation.txt"
 
-"$bin" --desktop --seed 7 --size 132x72 > "$out/interactive.txt" 2>&1 &
+"$bin" --desktop --seed 7 --size 132x72 --atlas-out "$out/atlas-report.json" > "$out/interactive.txt" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 window=
@@ -74,6 +74,23 @@ xdotool mousemove --window "$window" 520 340 click 1
 test_title 'cell [0-9]+,[0-9]+ · channel [0-9]+:'
 press 0
 test_title '1\.0× smooth'
+test_title 'Atlas@[0-9]+: [1-9][0-9]* candidates'
+press f
+test_title 'candidate #[1-9][0-9]* · [1-9][0-9]* cells'
+press e
+test_title 'Atlas report saved'
+python3 - "$out/atlas-report.json" <<'PY_ATLAS'
+import json, sys
+sample = json.load(open(sys.argv[1], encoding="utf-8"))
+assert sample["schema"] == "primordia-specimen-atlas-v1"
+assert sample["seed"] == 7 and sample["sampled_tick"] > 0
+assert sample["candidate_count"] == len(sample["candidates"]) > 0
+assert any(row["id"] == sample["selected_id"] for row in sample["candidates"])
+PY_ATLAS
+before=$(sha256sum "$out/atlas-report.json")
+press e
+test_title 'existing files are never overwritten'
+test "$before" = "$(sha256sum "$out/atlas-report.json")"
 import -window "$window" "$out/darkfield.png"
 # Confirm capture includes actual colored pixels, not a blank compositor image.
 colors=$(identify -format '%k' "$out/darkfield.png")

@@ -39,6 +39,7 @@ pub struct Options {
     pub checkpoint_in: Option<PathBuf>,
     pub checkpoint_out: Option<PathBuf>,
     pub tidal: Option<Transport>,
+    pub atlas_out: Option<PathBuf>,
     /// Headless: simulate on the GPU backend (`--features gpu` builds).
     pub gpu: bool,
     /// GPU detail factor (1 = same grid as the CPU, 2-3 = finer grid).
@@ -59,6 +60,7 @@ impl Default for Options {
             checkpoint_in: None,
             checkpoint_out: None,
             tidal: None,
+            atlas_out: None,
             gpu: false,
             detail: 1,
         }
@@ -89,6 +91,7 @@ OPTIONS:
         --frames <N>       Desktop smoke test: exit after N presented frames
         --tidal            Experimental closed conservative transport (headless or desktop)
         --tidal-control    Matched diffusion-only control (same initial field)
+        --atlas-out <PATH> Darkfield: enable Specimen Atlas and export a new report with E
     -t, --ticks <N>        Ticks to simulate in headless mode [default: 600]
         --size <WxH>       Field size for headless mode [default: 132x72]
         --json             Headless report as JSON
@@ -170,14 +173,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             }
             "--json" => opts.json = true,
             "--census" => opts.census = true,
-            "--checkpoint-in" | "--checkpoint-out" => {
+            "--checkpoint-in" | "--checkpoint-out" | "--atlas-out" => {
                 let path = value()
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| CliError(format!("{flag} requires a path")))?;
                 if flag == "--checkpoint-in" {
                     opts.checkpoint_in = Some(path.into());
-                } else {
+                } else if flag == "--checkpoint-out" {
                     opts.checkpoint_out = Some(path.into());
+                } else {
+                    opts.atlas_out = Some(path.into());
                 }
             }
             "--gpu" => opts.gpu = true,
@@ -200,6 +205,12 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             }
             other => return Err(CliError(format!("unknown argument '{other}'\n\n{USAGE}"))),
         }
+    }
+
+    if opts.atlas_out.is_some() && (!desktop || diagnose || opts.tidal.is_some()) {
+        return Err(CliError(
+            "--atlas-out requires the default Lenia model in --desktop".into(),
+        ));
     }
 
     if opts.tidal.is_some() {
@@ -350,5 +361,22 @@ mod tests {
         assert!(p(&["--desktop", "--frames", "0"]).is_err());
         assert!(p(&["--desktop", "--headless"]).is_err());
         assert!(p(&["--desktop", "--size", "512x289"]).is_err());
+    }
+    #[test]
+    fn atlas_export_is_explicit_and_lenia_only() {
+        assert!(matches!(
+            p(&["--desktop", "--atlas-out", "a.json"]).unwrap(),
+            Command::Desktop(Options {
+                atlas_out: Some(_),
+                ..
+            })
+        ));
+        for args in [
+            &["--headless", "--atlas-out", "a.json"][..],
+            &["--desktop", "--atlas-out", "a.json", "--tidal"],
+            &["--desktop", "--tidal", "--atlas-out", "a.json"],
+        ] {
+            assert!(p(args).is_err(), "{args:?}");
+        }
     }
 }

@@ -198,8 +198,9 @@ impl Display {
         world: &World,
         palette: &Palette,
         specimen: Option<(usize, usize)>,
+        contour: Option<super::atlas::Contour<'_>>,
     ) {
-        encode_field(world, palette, specimen, &mut self.bytes);
+        encode_field(world, palette, specimen, contour, &mut self.bytes);
         self.send_texels();
     }
 
@@ -313,6 +314,7 @@ fn encode_field(
     world: &World,
     palette: &Palette,
     selected: Option<(usize, usize)>,
+    contour: Option<super::atlas::Contour<'_>>,
     out: &mut [u8],
 ) {
     let selected = selected.map(|(x, y)| y * world.w + x);
@@ -341,6 +343,9 @@ fn encode_field(
         for (slot, value) in rgba.iter_mut().zip(emission) {
             *slot = (value * gain).round() as u8;
         }
+        if contour.as_ref().is_some_and(|c| c.border(i)) {
+            rgba[..3].copy_from_slice(&[206, 126, 255]);
+        }
         if selected == Some(i) {
             rgba[..3].copy_from_slice(&[245, 220, 255]);
         }
@@ -360,7 +365,7 @@ mod tests {
         let original = world.cells.clone();
         let palette = Palette::build(Scheme::Abyss, world.seed, world.channels);
         let mut texels = vec![0; world.w * world.h * 4];
-        encode_field(&world, &palette, Some((2, 0)), &mut texels);
+        encode_field(&world, &palette, Some((2, 0)), None, &mut texels);
         assert_eq!(world.cells, original);
         assert_eq!(texels[3], 204);
         assert_eq!(&texels[4..8], &[0, 0, 0, 0]);

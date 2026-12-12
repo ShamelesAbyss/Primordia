@@ -25,6 +25,11 @@ and needs the X11 keyboard runtime (e.g. Debian/Ubuntu's `libxkbcommon-x11-0`).
 | Left click | Select an observed cell; inspect coordinates and its strongest channel in the title. |
 | Escape | Close the native window. |
 
+For the default Lenia model press **C** to switch on the
+[Specimen Atlas](SPECIMEN-ATLAS.md). It traces sampled candidate outlines
+without changing the field; **F** selects a tracked candidate and **E**
+can save an opt-in JSON report.
+
 The simulation is the existing seeded CPU engine. The native renderer maps
 the current field into one color texel per simulation site, then renders via
 WGPU through a real surface. No decorative entities are inserted. Cell mode

@@ -2,6 +2,7 @@
 //! The field texture has one texel per simulated cell. Interpolation and shading
 //! change presentation only; this frontend does not change the simulation laws.
 
+mod atlas;
 mod display;
 
 use crate::cli::Options;
@@ -9,6 +10,7 @@ use crate::tidal;
 use crate::ui::palette::{Palette, PaletteChoice};
 use crate::World;
 use anyhow::{anyhow, bail, Context, Result};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -50,7 +52,12 @@ pub fn run(opts: &Options) -> Result<()> {
         Scene::Lenia(Box::new(world))
     };
     let event_loop = EventLoop::new().context("create desktop event loop")?;
-    let mut app = Observatory::new(scene, opts.desktop_frames);
+    let mut app = Observatory::new(scene, opts.desktop_frames, opts.atlas_out.clone());
+    if opts.atlas_out.is_some() {
+        if let Scene::Lenia(world) = &app.scene {
+            app.atlas.enable(world)?;
+        }
+    }
     event_loop.run_app(&mut app).context("native event loop")?;
     if let Some(error) = app.failure.take() {
         return Err(error);
@@ -213,6 +220,7 @@ impl Scene {
 
 struct Observatory {
     scene: Scene,
+    atlas: atlas::Atlas,
     window: Option<Arc<Window>>,
     display: Option<display::Display>,
     palette_choice: PaletteChoice,
@@ -233,7 +241,7 @@ struct Observatory {
 }
 
 impl Observatory {
-    fn new(scene: Scene, frame_limit: Option<u64>) -> Self {
+    fn new(scene: Scene, frame_limit: Option<u64>, atlas_out: Option<PathBuf>) -> Self {
         let now = Instant::now();
         let palette_choice = PaletteChoice::Auto;
         let palette = Palette::build(
@@ -243,6 +251,7 @@ impl Observatory {
         );
         Self {
             scene,
+            atlas: atlas::Atlas::new(atlas_out),
             window: None,
             display: None,
             palette_choice,
@@ -286,8 +295,14 @@ impl Observatory {
             .map(|site| self.scene.inspect(site))
             .unwrap_or_default();
         let model_note = self.scene.note();
+        let atlas_note = self.atlas.title();
+        let atlas_controls = if matches!(&self.scene, Scene::Lenia(_)) {
+            " · C Atlas · F select · E export"
+        } else {
+            ""
+        };
         format!(
-            "Primordia | Darkfield · {mode} · {:#x} / tick {} · {:.1}× {view} · {}{inspected}{model_note} | Space pause · N step · P palette · L cells",
+            "Primordia | Darkfield · {mode} · {:#x} / tick {} · {:.1}× {view} · {}{inspected}{model_note}{atlas_note} | Space pause · N step · P palette · L cells{atlas_controls}",
             self.scene.seed(), self.scene.tick(), self.camera.zoom, self.palette.scheme.name()
         )
     }
@@ -316,6 +331,17 @@ impl Observatory {
                 );
                 self.needs_upload = true;
             }
+            Key::Character("c" | "C") => {
+                if let Scene::Lenia(world) = &self.scene {
+                    self.atlas.toggle(world);
+                }
+                self.needs_upload = true;
+            }
+            Key::Character("f" | "F") => {
+                self.atlas.follow();
+                self.needs_upload = true;
+            }
+            Key::Character("e" | "E") => self.atlas.export(),
             Key::Character("l" | "L") => self.camera.smooth = !self.camera.smooth,
             Key::Character("0") => self.camera = Camera::default(),
             Key::Character("+" | "=") => self.camera.zoom_by(1.2),
@@ -335,7 +361,12 @@ impl Observatory {
         };
         if self.needs_upload {
             match &self.scene {
-                Scene::Lenia(world) => renderer.upload(world, &self.palette, self.specimen),
+                Scene::Lenia(world) => renderer.upload(
+                    world,
+                    &self.palette,
+                    self.specimen,
+                    self.atlas.contour(self.scene.dimensions()),
+                ),
                 Scene::Tidal(field) => renderer.upload_tidal(field, &self.palette, self.specimen),
             }
             self.needs_upload = false;
@@ -420,6 +451,7 @@ impl ApplicationHandler for Observatory {
                     self.specimen =
                         self.camera
                             .at(self.cursor, window.inner_size(), self.scene.dimensions());
+                    self.atlas.choose(self.specimen);
                     self.needs_upload = true;
                     self.dirty = true;
                     self.next_title = Instant::now();
@@ -461,6 +493,13 @@ impl ApplicationHandler for Observatory {
             // Drop scheduling debt instead of running unbounded catch-up on the UI thread.
             self.next_tick = Instant::now() + TICK_INTERVAL;
         }
+        if let Scene::Lenia(world) = &self.scene {
+            if self.atlas.update(world, self.paused) {
+                self.needs_upload = true;
+                self.dirty = true;
+                self.next_title = now;
+            }
+        }
         let waiting_to_draw = self.dirty || self.frame_limit.is_some();
         if waiting_to_draw && now >= self.next_draw {
             if let Some(window) = &self.window {
@@ -473,6 +512,12 @@ impl ApplicationHandler for Observatory {
             (false, false) => Some(self.next_tick),
             (true, true) => Some(self.next_draw),
             (true, false) => None,
+        };
+        let deadline = if self.atlas.pending() {
+            let check = now + Duration::from_millis(25);
+            Some(deadline.map_or(check, |other| other.min(check)))
+        } else {
+            deadline
         };
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }

@@ -707,6 +707,12 @@ impl Census {
         &self.frame
     }
 
+    /// Most recent per-cell labels in row-major order. A kept label indexes
+    /// the corresponding organism in `frame()`; other cells are NO_LABEL.
+    pub fn labels(&self) -> &[u32] {
+        &self.prev_labels
+    }
+
     /// Bounded history of events, oldest first.
     pub fn event_log(&self) -> &VecDeque<CensusEvent> {
         &self.log
