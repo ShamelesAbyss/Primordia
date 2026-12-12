@@ -291,7 +291,7 @@ fn neighbors(i: usize, width: usize, count: usize) -> [usize; 4] {
     let x = i % width;
     [
         (i + count - width) % count,
-        if x + 1 == width { i - width + 1 } else { i + 1 },
+        if x + 1 == width { i - x } else { i + 1 },
         (i + width) % count,
         if x == 0 { i + width - 1 } else { i - 1 },
     ]
