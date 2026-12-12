@@ -33,6 +33,17 @@ pub struct Rule {
     pub taps: Vec<KernelTap>,
 }
 
+/// Host-owned CPU step buffers. These hold derived scratch only, not any
+/// reproducible world state. A scratch value can be reused across worlds.
+#[derive(Default)]
+pub struct CpuScratch {
+    padded: Vec<f32>,
+    source_cols: Vec<usize>,
+    source_rows: Vec<usize>,
+    prepared: Vec<PreparedRule>,
+    shape: (usize, usize, usize, usize),
+}
+
 pub struct World {
     pub seed: u64,
     pub tick: u64,
@@ -479,6 +490,11 @@ impl World {
     }
 
     pub fn step(&mut self) {
+        self.step_with_scratch(&mut CpuScratch::default());
+    }
+
+    /// Same update order as `step`, retaining scratch across ticks.
+    pub fn step_with_scratch(&mut self, scratch: &mut CpuScratch) {
         let w = self.w;
         let h = self.h;
         let channels = self.channels;
@@ -500,49 +516,62 @@ impl World {
 
         // Channel-planar, periodically padded copy of the field: inner loops
         // become branch-free contiguous slices.
-        let mut padded = vec![0.0_f32; plane * channels];
+        let shape = (w, h, channels, r);
+        if scratch.shape != shape {
+            scratch.shape = shape;
+            scratch.source_cols.clear();
+            scratch
+                .source_cols
+                .extend((0..pw).map(|px| wrap_dim(px as i32 - r as i32, w) * channels));
+            scratch.source_rows.clear();
+            scratch
+                .source_rows
+                .extend((0..ph).map(|py| wrap_dim(py as i32 - r as i32, h) * w * channels));
+            let new_len = plane * channels;
+            scratch.padded.resize(new_len, 0.0);
+            // Do not pin a large field allocation across a smaller world.
+            if scratch.padded.capacity() > new_len.saturating_mul(2) {
+                scratch.padded.shrink_to(new_len);
+            }
+        }
         {
             let cells = &self.cells;
-            padded
+            let (source_cols, source_rows) = (&scratch.source_cols, &scratch.source_rows);
+            scratch
+                .padded
                 .par_chunks_mut(plane)
                 .enumerate()
                 .for_each(|(c, dst)| {
-                    for py in 0..ph {
-                        let sy = wrap_dim(py as i32 - r as i32, h);
-                        let src_row = &cells[sy * w * channels..(sy + 1) * w * channels];
-                        let dst_row = &mut dst[py * pw..(py + 1) * pw];
-                        for (px, d) in dst_row.iter_mut().enumerate() {
-                            let sx = wrap_dim(px as i32 - r as i32, w);
-                            *d = src_row[sx * channels + c];
+                    for (&offset, dst_row) in source_rows.iter().zip(dst.chunks_exact_mut(pw)) {
+                        let src_row = &cells[offset + c..offset + w * channels];
+                        for (dest, &column) in dst_row.iter_mut().zip(source_cols) {
+                            *dest = src_row[column];
                         }
                     }
                 });
         }
 
-        // Per-rule flattened tap offsets relative to the padded row origin.
-        let prepared: Vec<PreparedRule> = self
-            .rules
-            .iter()
-            .map(|rule| PreparedRule {
-                from: rule.from,
-                to: rule.to,
-                mu: rule.mu,
-                sigma: rule.sigma,
-                weight: rule.weight,
-                taps: rule
-                    .taps
-                    .iter()
-                    .map(|tap| {
-                        let off = (r as isize + tap.dy as isize) * pw as isize
-                            + (r as isize + tap.dx as isize);
-                        (off as usize, tap.weight)
-                    })
-                    .collect(),
-            })
-            .collect();
+        // Rules are public and can be edited in place; reuse allocation,
+        // not values. That prevents stale weights/settings after an edit.
+        scratch
+            .prepared
+            .resize_with(self.rules.len(), PreparedRule::default);
+        for (dst, rule) in scratch.prepared.iter_mut().zip(&self.rules) {
+            dst.from = rule.from;
+            dst.to = rule.to;
+            dst.mu = rule.mu;
+            dst.sigma = rule.sigma;
+            dst.weight = rule.weight;
+            dst.taps.clear();
+            dst.taps.extend(rule.taps.iter().map(|tap| {
+                let off =
+                    (r as isize + tap.dy as isize) * pw as isize + (r as isize + tap.dx as isize);
+                (off as usize, tap.weight)
+            }));
+        }
 
-        let padded = &padded;
-        let prepared = &prepared;
+        let padded = &scratch.padded;
+        let prepared = &scratch.prepared;
 
         self.next
             .par_chunks_mut(w * channels)
@@ -1222,6 +1251,7 @@ impl World {
     }
 }
 
+#[derive(Default)]
 struct PreparedRule {
     from: usize,
     to: usize,
@@ -1313,6 +1343,31 @@ mod tests {
     fn optimized_step_matches_reference_minimum_size() {
         // Smallest allowed field (24x12) with radius up to 8: halo wraps heavily.
         check_matches_reference(3, 24, 12, 20);
+    }
+
+    #[test]
+    fn reused_step_is_exact_across_rule_edits_and_grid_resize() {
+        let mut world = World::from_seed(7, 48, 32, None);
+        let mut scratch = CpuScratch::default();
+        let mut reference = world.clone_for_diagnose();
+        for _ in 0..3 {
+            world.step_with_scratch(&mut scratch);
+            reference.step_reference();
+        }
+        assert_eq!(world.cells, reference.cells);
+        let pad = scratch.padded.as_ptr();
+        world.rules[0].weight = 0.1;
+        reference.rules[0].weight = 0.1;
+        world.step_with_scratch(&mut scratch);
+        reference.step_reference();
+        assert_eq!(scratch.padded.as_ptr(), pad);
+        assert_eq!(world.cells, reference.cells);
+
+        world.resize(55, 36);
+        reference.resize(55, 36);
+        world.step_with_scratch(&mut scratch);
+        reference.step_reference();
+        assert_eq!(world.cells, reference.cells);
     }
 
     #[test]

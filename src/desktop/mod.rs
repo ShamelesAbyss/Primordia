@@ -178,9 +178,9 @@ impl Scene {
         }
     }
 
-    fn step(&mut self) {
+    fn step(&mut self, scratch: &mut crate::world::CpuScratch) {
         match self {
-            Self::Lenia(world) => world.step(),
+            Self::Lenia(world) => world.step_with_scratch(scratch),
             Self::Tidal(field) => {
                 field.step();
             }
@@ -220,6 +220,7 @@ impl Scene {
 
 struct Observatory {
     scene: Scene,
+    cpu_scratch: crate::world::CpuScratch,
     atlas: atlas::Atlas,
     window: Option<Arc<Window>>,
     display: Option<display::Display>,
@@ -251,6 +252,7 @@ impl Observatory {
         );
         Self {
             scene,
+            cpu_scratch: crate::world::CpuScratch::default(),
             atlas: atlas::Atlas::new(atlas_out),
             window: None,
             display: None,
@@ -278,7 +280,7 @@ impl Observatory {
     }
 
     fn step(&mut self) {
-        self.scene.step();
+        self.scene.step(&mut self.cpu_scratch);
         self.needs_upload = true;
         self.dirty = true;
     }

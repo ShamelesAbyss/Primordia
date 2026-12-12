@@ -168,6 +168,7 @@ fn restore_terminal() {
 
 struct App {
     world: World,
+    cpu_scratch: primordia::world::CpuScratch,
     chronicle: Chronicle,
     bestiary: Bestiary,
     genome_vault: GenomeVault,
@@ -241,6 +242,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) ->
     );
 
     let mut app = App {
+        cpu_scratch: primordia::world::CpuScratch::default(),
         world,
         chronicle,
         bestiary,
@@ -715,7 +717,7 @@ impl App {
         let done = if self.gpu_live_enabled {
             self.gpu_advance(n.max(1))
         } else {
-            self.world.step();
+            self.world.step_with_scratch(&mut self.cpu_scratch);
             1
         };
 
@@ -895,7 +897,7 @@ impl App {
     #[cfg(not(feature = "gpu"))]
     fn gpu_advance(&mut self, _n: u32) -> u32 {
         self.gpu_live_enabled = false;
-        self.world.step();
+        self.world.step_with_scratch(&mut self.cpu_scratch);
         1
     }
 
@@ -903,7 +905,7 @@ impl App {
     fn gpu_advance(&mut self, n: u32) -> u32 {
         let Some(sim) = self.gpu.as_mut() else {
             self.gpu_live_enabled = false;
-            self.world.step();
+            self.world.step_with_scratch(&mut self.cpu_scratch);
             return 1;
         };
         // Work on a copy-free basis: on failure the CPU state is still the
@@ -917,7 +919,7 @@ impl App {
                 self.detail_field = None;
                 self.gpu_detail = 1;
                 self.status_note = format!("GPU fault: {err}; switched to CPU");
-                self.world.step();
+                self.world.step_with_scratch(&mut self.cpu_scratch);
                 1
             }
         }

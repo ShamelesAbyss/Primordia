@@ -241,6 +241,7 @@ fn run_until(
 
 /// CPU or GPU tick driver with automatic CPU fallback.
 pub struct Stepper {
+    cpu_scratch: crate::world::CpuScratch,
     #[cfg(feature = "gpu")]
     gpu: Option<crate::gpu::GpuSim>,
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
@@ -270,6 +271,7 @@ impl Stepper {
             };
             Self {
                 gpu,
+                cpu_scratch: crate::world::CpuScratch::default(),
                 detail: 1,
                 field: None,
             }
@@ -280,6 +282,7 @@ impl Stepper {
                 eprintln!("backend: cpu (built without --features gpu)");
             }
             Self {
+                cpu_scratch: crate::world::CpuScratch::default(),
                 detail: 1,
                 field: None,
             }
@@ -335,7 +338,7 @@ impl Stepper {
             }
         }
         while world.tick < target {
-            world.step();
+            world.step_with_scratch(&mut self.cpu_scratch);
         }
     }
 }
