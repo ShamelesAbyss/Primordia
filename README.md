@@ -100,6 +100,10 @@ native window draws directly from the GPU-simulated field, with no
 per-frame field upload or readback. This preview is for fresh Lenia worlds;
 use the default CPU mode for Atlas or checkpoints.
 
+[Starlung](docs/research/STARLUNG.md) lets the window and simulation run at
+separate rates. Pick `--pace quiet`, `balanced` or `rapid`; the adaptive
+scheduler never changes the field equations or raw grid size.
+
 ### Explore, intervene, remember
 
 | System | Function |

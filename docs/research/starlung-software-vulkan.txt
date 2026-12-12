@@ -1,0 +1,128 @@
+# executable=912ad6b157662f9608483cbc12c271067038124de01c4f9bb11d4fb1a6046f8c  /tmp/primordia-starlung-frozen
+# frames=24 seed=7 affinity=0-3 rayon=4 llvmpipe=4
+rep=1 backend=cpu size=132x72 pace=quiet
+Darkfield verified presentation: frames=24 ticks=20 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=quiet elapsed_ms=1359 tick_samples=20 tick_p50_us=1441 tick_p95_us=2332 present_samples=24 present_p50_us=6673 present_p95_us=24284
+rep=1 backend=cpu size=132x72 pace=balanced
+Darkfield verified presentation: frames=24 ticks=26 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=balanced elapsed_ms=870 tick_samples=26 tick_p50_us=1361 tick_p95_us=3089 present_samples=24 present_p50_us=6318 present_p95_us=17551
+rep=1 backend=cpu size=132x72 pace=rapid
+Darkfield verified presentation: frames=24 ticks=31 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=rapid elapsed_ms=545 tick_samples=31 tick_p50_us=1701 tick_p95_us=2580 present_samples=24 present_p50_us=7326 present_p95_us=13093
+rep=1 backend=resident size=132x72 pace=quiet
+Darkfield verified presentation: frames=24 ticks=13 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=quiet elapsed_ms=1058 tick_samples=13 tick_p50_us=17647 tick_p95_us=24336 present_samples=24 present_p50_us=7067 present_p95_us=16043
+rep=1 backend=resident size=132x72 pace=balanced
+Darkfield verified presentation: frames=24 ticks=12 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=balanced elapsed_ms=738 tick_samples=12 tick_p50_us=79 tick_p95_us=35362 present_samples=24 present_p50_us=7038 present_p95_us=12030
+rep=1 backend=resident size=132x72 pace=rapid
+Darkfield verified presentation: frames=24 ticks=31 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=rapid elapsed_ms=1065 tick_samples=31 tick_p50_us=247 tick_p95_us=22907 present_samples=24 present_p50_us=8275 present_p95_us=27381
+rep=1 backend=cpu size=384x216 pace=quiet
+Darkfield verified presentation: frames=24 ticks=20 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=quiet elapsed_ms=1484 tick_samples=20 tick_p50_us=9690 tick_p95_us=23801 present_samples=24 present_p50_us=10303 present_p95_us=20208
+rep=1 backend=cpu size=384x216 pace=balanced
+Darkfield verified presentation: frames=24 ticks=26 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=balanced elapsed_ms=928 tick_samples=26 tick_p50_us=10404 tick_p95_us=14467 present_samples=24 present_p50_us=10870 present_p95_us=20280
+rep=1 backend=cpu size=384x216 pace=rapid
+Darkfield verified presentation: frames=24 ticks=31 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=rapid elapsed_ms=965 tick_samples=31 tick_p50_us=10524 tick_p95_us=13324 present_samples=24 present_p50_us=11151 present_p95_us=24220
+rep=1 backend=resident size=384x216 pace=quiet
+Darkfield verified presentation: frames=24 ticks=20 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=quiet elapsed_ms=4973 tick_samples=20 tick_p50_us=142089 tick_p95_us=177061 present_samples=24 present_p50_us=7985 present_p95_us=155615
+rep=1 backend=resident size=384x216 pace=balanced
+Darkfield verified presentation: frames=24 ticks=21 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=balanced elapsed_ms=5182 tick_samples=21 tick_p50_us=230 tick_p95_us=172146 present_samples=24 present_p50_us=10909 present_p95_us=143499
+rep=1 backend=resident size=384x216 pace=rapid
+Darkfield verified presentation: frames=24 ticks=17 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=rapid elapsed_ms=4107 tick_samples=17 tick_p50_us=163 tick_p95_us=184879 present_samples=24 present_p50_us=7571 present_p95_us=163414
+rep=2 backend=cpu size=132x72 pace=rapid
+Darkfield verified presentation: frames=24 ticks=32 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=rapid elapsed_ms=597 tick_samples=32 tick_p50_us=1975 tick_p95_us=4082 present_samples=24 present_p50_us=7305 present_p95_us=19176
+rep=2 backend=cpu size=132x72 pace=balanced
+Darkfield verified presentation: frames=24 ticks=17 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=balanced elapsed_ms=570 tick_samples=17 tick_p50_us=1565 tick_p95_us=3234 present_samples=24 present_p50_us=6900 present_p95_us=8547
+rep=2 backend=cpu size=132x72 pace=quiet
+Darkfield verified presentation: frames=24 ticks=16 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=quiet elapsed_ms=1066 tick_samples=16 tick_p50_us=1460 tick_p95_us=5460 present_samples=24 present_p50_us=6679 present_p95_us=15941
+rep=2 backend=resident size=132x72 pace=rapid
+Darkfield verified presentation: frames=24 ticks=15 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=rapid elapsed_ms=982 tick_samples=15 tick_p50_us=18255 tick_p95_us=55052 present_samples=24 present_p50_us=8152 present_p95_us=25416
+rep=2 backend=resident size=132x72 pace=balanced
+Darkfield verified presentation: frames=24 ticks=20 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=balanced elapsed_ms=1101 tick_samples=20 tick_p50_us=1448 tick_p95_us=28125 present_samples=24 present_p50_us=8451 present_p95_us=24679
+rep=2 backend=resident size=132x72 pace=quiet
+Darkfield verified presentation: frames=24 ticks=15 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=quiet elapsed_ms=1639 tick_samples=15 tick_p50_us=163 tick_p95_us=66938 present_samples=24 present_p50_us=6729 present_p95_us=25689
+rep=2 backend=cpu size=384x216 pace=rapid
+Darkfield verified presentation: frames=24 ticks=23 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=rapid elapsed_ms=795 tick_samples=23 tick_p50_us=11255 tick_p95_us=15296 present_samples=24 present_p50_us=11310 present_p95_us=19550
+rep=2 backend=cpu size=384x216 pace=balanced
+Darkfield verified presentation: frames=24 ticks=24 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=balanced elapsed_ms=992 tick_samples=24 tick_p50_us=11166 tick_p95_us=13649 present_samples=24 present_p50_us=11386 present_p95_us=22857
+rep=2 backend=cpu size=384x216 pace=quiet
+Darkfield verified presentation: frames=24 ticks=20 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=quiet elapsed_ms=1354 tick_samples=20 tick_p50_us=10924 tick_p95_us=13649 present_samples=24 present_p50_us=10742 present_p95_us=20499
+rep=2 backend=resident size=384x216 pace=rapid
+Darkfield verified presentation: frames=24 ticks=18 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=rapid elapsed_ms=4322 tick_samples=18 tick_p50_us=162 tick_p95_us=198337 present_samples=24 present_p50_us=7936 present_p95_us=169303
+rep=2 backend=resident size=384x216 pace=balanced
+Darkfield verified presentation: frames=24 ticks=24 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=balanced elapsed_ms=5637 tick_samples=24 tick_p50_us=247 tick_p95_us=167231 present_samples=24 present_p50_us=10966 present_p95_us=160032
+rep=2 backend=resident size=384x216 pace=quiet
+Darkfield verified presentation: frames=24 ticks=21 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=quiet elapsed_ms=5256 tick_samples=21 tick_p50_us=194 tick_p95_us=177500 present_samples=24 present_p50_us=16336 present_p95_us=91917
+rep=3 backend=cpu size=132x72 pace=quiet
+Darkfield verified presentation: frames=24 ticks=15 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=quiet elapsed_ms=1048 tick_samples=15 tick_p50_us=1484 tick_p95_us=12039 present_samples=24 present_p50_us=7016 present_p95_us=16253
+rep=3 backend=cpu size=132x72 pace=balanced
+Darkfield verified presentation: frames=24 ticks=19 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=balanced elapsed_ms=648 tick_samples=19 tick_p50_us=1739 tick_p95_us=2618 present_samples=24 present_p50_us=7322 present_p95_us=13307
+rep=3 backend=cpu size=132x72 pace=rapid
+Darkfield verified presentation: frames=24 ticks=33 seed=0x7 field=132x72 model=primordia-lenia
+Starlung UI timing: pace=rapid elapsed_ms=603 tick_samples=33 tick_p50_us=1873 tick_p95_us=3118 present_samples=24 present_p50_us=8607 present_p95_us=12152
+rep=3 backend=resident size=132x72 pace=quiet
+Darkfield verified presentation: frames=24 ticks=12 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=quiet elapsed_ms=1228 tick_samples=12 tick_p50_us=18792 tick_p95_us=38526 present_samples=24 present_p50_us=7045 present_p95_us=17416
+rep=3 backend=resident size=132x72 pace=balanced
+Darkfield verified presentation: frames=24 ticks=13 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=balanced elapsed_ms=889 tick_samples=13 tick_p50_us=22837 tick_p95_us=34122 present_samples=24 present_p50_us=6858 present_p95_us=20936
+rep=3 backend=resident size=132x72 pace=rapid
+Darkfield verified presentation: frames=24 ticks=24 seed=0x7 field=132x72 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=rapid elapsed_ms=1128 tick_samples=24 tick_p50_us=19277 tick_p95_us=30141 present_samples=24 present_p50_us=9179 present_p95_us=29107
+rep=3 backend=cpu size=384x216 pace=quiet
+Darkfield verified presentation: frames=24 ticks=29 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=quiet elapsed_ms=1969 tick_samples=29 tick_p50_us=10188 tick_p95_us=17236 present_samples=24 present_p50_us=10973 present_p95_us=27978
+rep=3 backend=cpu size=384x216 pace=balanced
+Darkfield verified presentation: frames=24 ticks=24 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=balanced elapsed_ms=922 tick_samples=24 tick_p50_us=11623 tick_p95_us=14446 present_samples=24 present_p50_us=11959 present_p95_us=14764
+rep=3 backend=cpu size=384x216 pace=rapid
+Darkfield verified presentation: frames=24 ticks=31 seed=0x7 field=384x216 model=primordia-lenia
+Starlung UI timing: pace=rapid elapsed_ms=1070 tick_samples=31 tick_p50_us=10697 tick_p95_us=23195 present_samples=24 present_p50_us=11932 present_p95_us=20832
+rep=3 backend=resident size=384x216 pace=quiet
+Darkfield verified presentation: frames=24 ticks=23 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=quiet elapsed_ms=5725 tick_samples=23 tick_p50_us=195 tick_p95_us=180131 present_samples=24 present_p50_us=11785 present_p95_us=152401
+rep=3 backend=resident size=384x216 pace=balanced
+Darkfield verified presentation: frames=24 ticks=21 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=balanced elapsed_ms=5064 tick_samples=21 tick_p50_us=164 tick_p95_us=180269 present_samples=24 present_p50_us=15524 present_p95_us=131257
+rep=3 backend=resident size=384x216 pace=rapid
+Darkfield verified presentation: frames=24 ticks=22 seed=0x7 field=384x216 model=marrowlight
+Marrowlight field transfers: uploads=1 readbacks=0
+Starlung UI timing: pace=rapid elapsed_ms=5389 tick_samples=22 tick_p50_us=171 tick_p95_us=203603 present_samples=24 present_p50_us=12410 present_p95_us=158116

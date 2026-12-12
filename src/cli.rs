@@ -21,6 +21,24 @@ pub enum Command {
     Version,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopPace {
+    Quiet,
+    #[default]
+    Balanced,
+    Rapid,
+}
+
+impl DesktopPace {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quiet => "quiet",
+            Self::Balanced => "balanced",
+            Self::Rapid => "rapid",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
     /// Fixed universe seed. `None` means a fresh seed from the clock.
@@ -38,6 +56,7 @@ pub struct Options {
     /// Desktop: exit after presenting the indicated number of frames.
     pub desktop_frames: Option<u64>,
     pub resident: bool,
+    pub pace: Option<DesktopPace>,
     pub checkpoint_in: Option<PathBuf>,
     pub checkpoint_out: Option<PathBuf>,
     pub tidal: Option<Transport>,
@@ -62,6 +81,7 @@ impl Default for Options {
             census: false,
             desktop_frames: None,
             resident: false,
+            pace: None,
             checkpoint_in: None,
             checkpoint_out: None,
             tidal: None,
@@ -109,6 +129,7 @@ OPTIONS:
         --headless         Simulate without the terminal UI and print a report
         --desktop          Open the native Darkfield observatory (desktop build)
         --resident         Darkfield: opt in to direct GPU simulation and projection
+        --pace <MODE>      Darkfield: quiet, balanced (default), or rapid
         --frames <N>       Desktop smoke test: exit after N presented frames
         --tidal            Experimental closed conservative transport (headless or desktop)
         --tidal-control    Matched diffusion-only control (same initial field)
@@ -178,6 +199,14 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             "--headless" => headless = true,
             "--desktop" => desktop = true,
             "--resident" => opts.resident = true,
+            "--pace" => {
+                opts.pace = Some(match value().as_deref() {
+                    Some("quiet") => DesktopPace::Quiet,
+                    Some("balanced") => DesktopPace::Balanced,
+                    Some("rapid") => DesktopPace::Rapid,
+                    _ => return Err(CliError("--pace requires quiet, balanced, or rapid".into())),
+                });
+            }
             "--tidal" | "--tidal-control" => {
                 if opts.tidal.is_some() {
                     return Err(CliError("choose either --tidal or --tidal-control".into()));
@@ -335,8 +364,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
                 "--desktop supports up to 147456 cells and 2048 cells per axis".into(),
             ));
         }
-    } else if opts.desktop_frames.is_some() {
-        return Err(CliError("--frames requires --desktop".into()));
+    } else if opts.desktop_frames.is_some() || opts.pace.is_some() {
+        return Err(CliError("--frames and --pace require --desktop".into()));
     }
 
     if opts.census {
@@ -428,6 +457,19 @@ mod tests {
         assert!(p(&["--desktop", "--headless"]).is_err());
         assert!(p(&["--desktop", "--size", "512x289"]).is_err());
     }
+    #[test]
+    fn adaptive_pace_has_explicit_bounded_presets() {
+        assert!(matches!(
+            p(&["--desktop", "--pace", "quiet"]).unwrap(),
+            Command::Desktop(Options {
+                pace: Some(DesktopPace::Quiet),
+                ..
+            })
+        ));
+        assert!(p(&["--desktop", "--pace", "unlimited"]).is_err());
+        assert!(p(&["--headless", "--pace", "rapid"]).is_err());
+    }
+
     #[test]
     fn gpu_resident_mode_cannot_publish_stale_cpu_inspection() {
         assert!(matches!(

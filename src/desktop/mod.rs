@@ -3,13 +3,15 @@
 //! change presentation only; this frontend does not change the simulation laws.
 
 mod atlas;
+mod cadence;
 mod display;
 
-use crate::cli::Options;
+use crate::cli::{DesktopPace, Options};
 use crate::tidal;
 use crate::ui::palette::{Palette, PaletteChoice};
 use crate::World;
 use anyhow::{anyhow, bail, Context, Result};
+use cadence::{Cadence, Work};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,8 +22,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-const TICK_INTERVAL: Duration = Duration::from_millis(33);
-const DRAW_INTERVAL: Duration = Duration::from_millis(16);
+const MIN_COOLDOWN: Duration = Duration::from_millis(1);
 const SMOKE_DEADLINE: Duration = Duration::from_secs(30);
 
 pub fn run(opts: &Options) -> Result<()> {
@@ -57,6 +58,7 @@ pub fn run(opts: &Options) -> Result<()> {
         opts.desktop_frames,
         opts.atlas_out.clone(),
         opts.resident,
+        opts.pace.unwrap_or_default(),
     );
     if opts.atlas_out.is_some() {
         if let Scene::Lenia(world) = &app.scene {
@@ -86,6 +88,11 @@ pub fn run(opts: &Options) -> Result<()> {
             let (uploads, readbacks) = sim.field_transfers();
             println!("Marrowlight field transfers: uploads={uploads} readbacks={readbacks}");
         }
+        let elapsed = app
+            .first_present
+            .zip(app.last_present)
+            .map_or(Duration::ZERO, |(a, b)| b.duration_since(a));
+        println!("{}", app.cadence.report(elapsed));
     }
     if let Some(path) = &opts.checkpoint_out {
         match &app.scene {
@@ -249,6 +256,11 @@ struct Observatory {
     scene: Scene,
     cpu_scratch: crate::world::CpuScratch,
     prefer_resident: bool,
+    cadence: Cadence,
+    occluded: bool,
+    zero_size: bool,
+    first_present: Option<Instant>,
+    last_present: Option<Instant>,
     atlas: atlas::Atlas,
     window: Option<Arc<Window>>,
     display: Option<display::Display>,
@@ -275,6 +287,7 @@ impl Observatory {
         frame_limit: Option<u64>,
         atlas_out: Option<PathBuf>,
         prefer_resident: bool,
+        pace: DesktopPace,
     ) -> Self {
         let now = Instant::now();
         let palette_choice = PaletteChoice::Auto;
@@ -287,6 +300,11 @@ impl Observatory {
             scene,
             cpu_scratch: crate::world::CpuScratch::default(),
             prefer_resident,
+            cadence: Cadence::new(pace),
+            occluded: false,
+            zero_size: false,
+            first_present: None,
+            last_present: None,
             atlas: atlas::Atlas::new(atlas_out),
             window: None,
             display: None,
@@ -314,10 +332,20 @@ impl Observatory {
     }
 
     fn step(&mut self) -> Result<()> {
+        let started = Instant::now();
         self.scene.step(&mut self.cpu_scratch)?;
+        self.cadence.observe(Work::Tick, started.elapsed());
         self.needs_upload = true;
         self.dirty = true;
         Ok(())
+    }
+
+    fn reset_clock(&mut self) {
+        let now = Instant::now();
+        self.next_tick = now + self.cadence.interval(Work::Tick);
+        self.next_draw = now;
+        self.needs_upload = true;
+        self.dirty = true;
     }
 
     fn title(&self) -> String {
@@ -339,8 +367,8 @@ impl Observatory {
             ""
         };
         format!(
-            "Primordia | Darkfield · {mode} · {:#x} / tick {} · {:.1}× {view} · {}{inspected}{model_note}{atlas_note} | Space pause · N step · P palette · L cells{atlas_controls}",
-            self.scene.seed(), self.scene.tick(), self.camera.zoom, self.palette.scheme.name()
+            "Primordia | Darkfield · {mode} · {:#x} / tick {} · {:.1}× {view} · {} · {} pace{inspected}{model_note}{atlas_note} | Space pause · N step · P palette · L cells{atlas_controls}",
+            self.scene.seed(), self.scene.tick(), self.camera.zoom, self.palette.scheme.name(), self.cadence.label()
         )
     }
 
@@ -349,7 +377,7 @@ impl Observatory {
             Key::Named(NamedKey::Escape) => event_loop.exit(),
             Key::Named(NamedKey::Space) => {
                 self.paused = !self.paused;
-                self.next_tick = Instant::now() + TICK_INTERVAL;
+                self.next_tick = Instant::now() + self.cadence.interval(Work::Tick);
             }
             Key::Named(NamedKey::ArrowLeft) => self.camera.pan(-0.10, 0.0),
             Key::Named(NamedKey::ArrowRight) => self.camera.pan(0.10, 0.0),
@@ -392,6 +420,10 @@ impl Observatory {
     }
 
     fn draw(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        if self.occluded || self.zero_size {
+            return Ok(());
+        }
+        let started = Instant::now();
         let Some(window) = &self.window else {
             return Ok(());
         };
@@ -412,7 +444,15 @@ impl Observatory {
             }
         }
         let visible = renderer.draw(window, &self.camera, projection)?;
+        let finished = Instant::now();
+        self.cadence
+            .observe(Work::Draw, finished.duration_since(started));
+        // Redraw requests are asynchronous; update the deadline using the
+        // actual measured service time when the window event completes.
+        self.next_draw = (started + self.cadence.interval(Work::Draw)).max(finished + MIN_COOLDOWN);
         if visible {
+            self.first_present.get_or_insert(finished);
+            self.last_present = Some(finished);
             self.needs_upload = false;
             self.presented += 1;
             self.dirty = false;
@@ -469,9 +509,11 @@ impl ApplicationHandler for Observatory {
             Ok((window, display)) => {
                 self.window = Some(window);
                 self.display = Some(display);
+                self.occluded = false;
+                self.zero_size = false;
                 self.needs_upload = true;
                 self.dirty = true;
-                self.next_tick = Instant::now();
+                self.reset_clock();
             }
             Err(error) => self.fail(event_loop, error.context("start Darkfield")),
         }
@@ -496,7 +538,21 @@ impl ApplicationHandler for Observatory {
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Occluded(occluded) => {
+                let was_hidden = self.occluded || self.zero_size;
+                self.occluded = occluded;
+                if was_hidden && !self.occluded && !self.zero_size {
+                    self.cadence.reset_estimates();
+                    self.reset_clock();
+                }
+            }
             WindowEvent::Resized(size) => {
+                let was_zero = self.zero_size;
+                self.zero_size = size.width == 0 || size.height == 0;
+                if was_zero && !self.zero_size {
+                    self.cadence.reset_estimates();
+                    self.reset_clock();
+                }
                 if let Some(display) = &mut self.display {
                     display.resize(size);
                 }
@@ -552,8 +608,12 @@ impl ApplicationHandler for Observatory {
             );
             return;
         }
-        if self.window.is_none() {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        if self.window.is_none() || self.occluded || self.zero_size {
+            if self.frame_limit.is_some() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.smoke_deadline));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
             return;
         }
         if !self.paused && now >= self.next_tick {
@@ -562,7 +622,8 @@ impl ApplicationHandler for Observatory {
                 return;
             }
             // Drop scheduling debt instead of running unbounded catch-up on the UI thread.
-            self.next_tick = Instant::now() + TICK_INTERVAL;
+            self.next_tick =
+                (now + self.cadence.interval(Work::Tick)).max(Instant::now() + MIN_COOLDOWN);
         }
         if let Scene::Lenia(world) = &self.scene {
             if self.atlas.update(world, self.paused) {
@@ -576,7 +637,7 @@ impl ApplicationHandler for Observatory {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
-            self.next_draw = now + DRAW_INTERVAL;
+            self.next_draw = now + self.cadence.interval(Work::Draw);
         }
         let deadline = match (self.paused, waiting_to_draw) {
             (false, true) => Some(self.next_tick.min(self.next_draw)),
@@ -587,6 +648,11 @@ impl ApplicationHandler for Observatory {
         let deadline = if self.atlas.pending() {
             let check = now + Duration::from_millis(25);
             Some(deadline.map_or(check, |other| other.min(check)))
+        } else {
+            deadline
+        };
+        let deadline = if self.frame_limit.is_some() {
+            Some(deadline.map_or(self.smoke_deadline, |time| time.min(self.smoke_deadline)))
         } else {
             deadline
         };
