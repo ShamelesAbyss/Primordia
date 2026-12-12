@@ -1,6 +1,6 @@
 //! Minimal, dependency-free command line parsing for Primordia.
 
-use std::fmt;
+use std::{fmt, path::PathBuf};
 
 use crate::census::MAX_CENSUS_CELLS;
 
@@ -35,6 +35,8 @@ pub struct Options {
     pub census: bool,
     /// Desktop: exit after presenting the indicated number of frames.
     pub desktop_frames: Option<u64>,
+    pub checkpoint_in: Option<PathBuf>,
+    pub checkpoint_out: Option<PathBuf>,
     /// Headless: simulate on the GPU backend (`--features gpu` builds).
     pub gpu: bool,
     /// GPU detail factor (1 = same grid as the CPU, 2-3 = finer grid).
@@ -52,6 +54,8 @@ impl Default for Options {
             report_every: 0,
             census: false,
             desktop_frames: None,
+            checkpoint_in: None,
+            checkpoint_out: None,
             gpu: false,
             detail: 1,
         }
@@ -85,6 +89,8 @@ OPTIONS:
         --json             Headless report as JSON
         --every <N>        Headless: print a report every N ticks
         --census           Headless: attach a tracked census to each report
+        --checkpoint-in <PATH>   Open a CPU world (headless advances --ticks additional ticks)
+        --checkpoint-out <PATH>  Save the CPU world on clean exit; never overwrite
         --gpu              Headless: run on the GPU backend (falls back to CPU)
         --detail <K>       Headless/diagnose GPU detail factor 1-3 [default: 1]
         --gpu-diagnose     Probe the GPU, verify GPU == CPU, benchmark both, exit
@@ -124,6 +130,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
     let mut opts = Options::default();
     let mut headless = false;
     let mut desktop = false;
+    let mut size_set = false;
     let mut diagnose = false;
     let mut args = args.into_iter();
 
@@ -148,6 +155,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             }
             "--json" => opts.json = true,
             "--census" => opts.census = true,
+            "--checkpoint-in" | "--checkpoint-out" => {
+                let path = value()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| CliError(format!("{flag} requires a path")))?;
+                if flag == "--checkpoint-in" {
+                    opts.checkpoint_in = Some(path.into());
+                } else {
+                    opts.checkpoint_out = Some(path.into());
+                }
+            }
             "--gpu" => opts.gpu = true,
             "--detail" => {
                 let k = parse_u64(&flag, value())?;
@@ -164,11 +181,31 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
                 let (w, h) = parse_size(value())?;
                 opts.width = w;
                 opts.height = h;
+                size_set = true;
             }
             other => return Err(CliError(format!("unknown argument '{other}'\n\n{USAGE}"))),
         }
     }
 
+    if opts.checkpoint_in.is_some() || opts.checkpoint_out.is_some() {
+        if (!headless && !desktop) || diagnose || opts.gpu || opts.detail != 1 {
+            return Err(CliError(
+                "world checkpoints require CPU --headless or --desktop mode".into(),
+            ));
+        }
+        if opts.checkpoint_in.is_some() && (opts.seed.is_some() || size_set) {
+            return Err(CliError(
+                "--checkpoint-in already defines the seed and field size".into(),
+            ));
+        }
+        if opts.checkpoint_in.is_none()
+            && opts.width.saturating_mul(opts.height) > crate::checkpoint::MAX_CELLS
+        {
+            return Err(CliError(
+                "--checkpoint-out requested for a field above the archive budget".into(),
+            ));
+        }
+    }
     if desktop {
         if headless || diagnose || opts.gpu || opts.detail != 1 {
             return Err(CliError(

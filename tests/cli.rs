@@ -135,3 +135,77 @@ fn headless_census_is_opt_in_and_budgeted() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("--census"));
     }
 }
+
+#[test]
+fn checkpoint_cli_resumes_with_identical_reports_and_refuses_to_clobber() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "primordia-archive-cli-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("world.json");
+    let path_arg = path.to_str().unwrap();
+    let first = primordia(&[
+        "--headless",
+        "--seed",
+        "7",
+        "--size",
+        "48x32",
+        "--ticks",
+        "12",
+        "--checkpoint-out",
+        path_arg,
+    ]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let original = std::fs::read(&path).unwrap();
+
+    let canonical = |run: Output| {
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let mut report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        report.as_object_mut().unwrap().remove("ticks_per_second");
+        report
+    };
+    let resumed = primordia(&[
+        "--headless",
+        "--checkpoint-in",
+        path_arg,
+        "--ticks",
+        "9",
+        "--json",
+    ]);
+    let control = primordia(&[
+        "--headless",
+        "--seed",
+        "7",
+        "--size",
+        "48x32",
+        "--ticks",
+        "21",
+        "--json",
+    ]);
+    assert_eq!(canonical(resumed), canonical(control));
+    let collision = primordia(&[
+        "--headless",
+        "--checkpoint-in",
+        path_arg,
+        "--checkpoint-out",
+        path_arg,
+        "--ticks",
+        "1",
+    ]);
+    assert!(!collision.status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}

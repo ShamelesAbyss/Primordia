@@ -2,7 +2,8 @@
 
 use crate::chronicle::{unix_now, ChronicleBias, RunRecord};
 use crate::genome::{GenomeSnapshot, KernelTapGenome, RuleGenome};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha12Rng;
 use ratatui::style::Color;
 use rayon::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,7 +44,8 @@ pub struct World {
     pub cells: Vec<f32>,
     pub next: Vec<f32>,
     pub rules: Vec<Rule>,
-    pub rng: StdRng,
+    /// Explicit version of the locked rand 0.8 StdRng algorithm for replay.
+    pub rng: ChaCha12Rng,
     pub last_center_x: f32,
     pub last_center_y: f32,
     pub motion_score: f32,
@@ -61,7 +63,7 @@ pub enum KernelArchetype {
 }
 
 impl KernelArchetype {
-    pub fn random(rng: &mut StdRng) -> Self {
+    pub fn random(rng: &mut ChaCha12Rng) -> Self {
         match rng.gen_range(0..6) {
             0 => Self::Orbium,
             1 => Self::Manta,
@@ -72,7 +74,7 @@ impl KernelArchetype {
         }
     }
 
-    pub fn shape(&self, rng: &mut StdRng) -> (usize, f32, f32, f32, f32, f32) {
+    pub fn shape(&self, rng: &mut ChaCha12Rng) -> (usize, f32, f32, f32, f32, f32) {
         match self {
             Self::Orbium => (
                 rng.gen_range(2..5),
@@ -125,7 +127,7 @@ impl KernelArchetype {
         }
     }
 
-    pub fn ring_weight(&self, ring: usize, rng: &mut StdRng) -> f32 {
+    pub fn ring_weight(&self, ring: usize, rng: &mut ChaCha12Rng) -> f32 {
         match self {
             Self::Orbium => rng.gen_range(0.18..1.00),
             Self::Manta => {
@@ -154,7 +156,7 @@ impl KernelArchetype {
 
 impl Rule {
     pub fn random(
-        rng: &mut StdRng,
+        rng: &mut ChaCha12Rng,
         channels: usize,
         radius: i32,
         bias: Option<&ChronicleBias>,
@@ -286,7 +288,7 @@ impl World {
     }
 
     pub fn from_seed(seed: u64, w: usize, h: usize, bias: Option<ChronicleBias>) -> Self {
-        let mut rng = StdRng::seed_from_u64(seed);
+        let mut rng = ChaCha12Rng::seed_from_u64(seed);
 
         let mut channels = rng.gen_range(MIN_CHANNELS..=MAX_CHANNELS);
         let mut base_rules = rng.gen_range(MIN_RULES..=MAX_RULES);
@@ -359,7 +361,7 @@ impl World {
             saved_h
         };
 
-        let rng = StdRng::seed_from_u64(snapshot.seed ^ 0x6D65_6D6F_7279);
+        let rng = ChaCha12Rng::seed_from_u64(snapshot.seed ^ 0x6D65_6D6F_7279);
 
         let rules = snapshot
             .rules

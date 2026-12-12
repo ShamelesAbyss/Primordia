@@ -4,12 +4,21 @@ set -euo pipefail
 bin=${1:?supply the built primordia binary}
 out=${2:?supply the output directory}
 mkdir -p "$out"
-timeout 45s "$bin" --desktop --seed 7 --size 132x72 --frames 12 > "$out/presentation.txt" 2>&1 || {
+timeout 45s "$bin" --desktop --seed 7 --size 132x72 --frames 12 --checkpoint-out "$out/opening.world.json" > "$out/presentation.txt" 2>&1 || {
     status=$?
     cat "$out/presentation.txt" >&2
     exit "$status"
 }
 grep -Eq 'Darkfield verified presentation: frames=12 ticks=[1-9][0-9]* seed=0x7 field=132x72' "$out/presentation.txt"
+checkpoint_tick="$(sed -En 's/.*frames=12 ticks=([0-9]+).*/\1/p' "$out/presentation.txt")"
+test -s "$out/opening.world.json"
+timeout 45s "$bin" --desktop --checkpoint-in "$out/opening.world.json" --frames 12 > "$out/resumed-presentation.txt" 2>&1 || {
+    status=$?
+    cat "$out/resumed-presentation.txt" >&2
+    exit "$status"
+}
+resumed_tick="$(sed -En 's/.*frames=12 ticks=([0-9]+).*/\1/p' "$out/resumed-presentation.txt")"
+[[ "$resumed_tick" =~ ^[0-9]+$ && "$resumed_tick" -gt "$checkpoint_tick" ]]
 
 "$bin" --desktop --seed 7 --size 132x72 > "$out/interactive.txt" 2>&1 &
 pid=$!
@@ -36,24 +45,33 @@ test_title() {
     return 1
 }
 test_title 'live · 0x7 / tick [1-9]'
-xdotool windowfocus --sync "$window" key space
+xdotool windowfocus --sync "$window"
+[[ "$(xdotool getwindowfocus)" == "$window" ]]
+sleep .15
+# Hold keys over at least one display interval on slower X11 runners.
+press() {
+    xdotool keydown "$1"
+    sleep .08
+    xdotool keyup "$1"
+}
+press space
 initial=$(test_title 'PAUSED')
 tick=$(sed -E 's/.*\/ tick ([0-9]+).*/\1/' <<<"$initial")
-xdotool key n
+press n
 test_title "PAUSED.*tick $((tick + 1)) ·"
-xdotool key l
+press l
 test_title '× cells'
-xdotool key equal
+press equal
 test_title '1\.2× cells'
 xdotool mousemove --window "$window" 520 340 click 1
 test_title 'cell [0-9]+,[0-9]+ · channel [0-9]+:'
-xdotool key 0
+press 0
 test_title '1\.0× smooth'
 import -window "$window" "$out/darkfield.png"
 # Confirm capture includes actual colored pixels, not a blank compositor image.
 colors=$(identify -format '%k' "$out/darkfield.png")
 test "$colors" -gt 40
-xdotool key Escape
+press Escape
 for _ in {1..20}; do
     if ! kill -0 "$pid" 2>/dev/null; then break; fi
     sleep 0.15

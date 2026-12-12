@@ -1303,6 +1303,7 @@ dependencies = [
  "crossterm",
  "pollster",
  "rand",
+ "rand_chacha",
  "ratatui",
  "rayon",
  "serde",

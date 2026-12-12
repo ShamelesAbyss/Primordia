@@ -173,18 +173,42 @@ fn summarize(frame: &CensusFrame, previous_tick: Option<u64>) -> CensusStudy {
 }
 
 /// Run a headless simulation, calling `emit` for every report produced.
-pub fn run(opts: &Options, mut emit: impl FnMut(&Report)) -> World {
-    let mut world = match opts.seed {
+pub fn run(opts: &Options, emit: impl FnMut(&Report)) -> World {
+    let world = match opts.seed {
         Some(seed) => World::from_seed(seed, opts.width, opts.height, None),
         None => World::new(opts.width, opts.height, None),
     };
+    run_until(world, opts.ticks, opts, emit)
+}
+
+/// Advance a loaded CPU world by `opts.ticks` additional ticks.
+pub fn resume(world: World, opts: &Options, emit: impl FnMut(&Report)) -> anyhow::Result<World> {
+    use anyhow::Context;
+    anyhow::ensure!(
+        !opts.gpu && opts.detail == 1,
+        "CPU checkpoints require CPU continuation"
+    );
+    let target = world
+        .tick
+        .checked_add(opts.ticks)
+        .context("requested final tick overflows u64")?;
+    Ok(run_until(world, target, opts, emit))
+}
+
+fn run_until(
+    mut world: World,
+    target: u64,
+    opts: &Options,
+    mut emit: impl FnMut(&Report),
+) -> World {
     let mut stepper = Stepper::new(opts.gpu);
     stepper.set_detail(opts.detail);
     let mut observer = opts.census.then(|| Census::new(CensusConfig::default()));
     let mut previous_tick = None;
     let start = Instant::now();
+    let start_tick = world.tick;
     let mut emit_report = |world: &World| {
-        let mut observation = report(world, tps(world.tick, start));
+        let mut observation = report(world, tps(world.tick - start_tick, start));
         if let Some(observer) = &mut observer {
             observation.census = Some(if world.w.saturating_mul(world.h) <= MAX_CENSUS_CELLS {
                 let measurement = summarize(observer.observe(world), previous_tick);
@@ -198,13 +222,16 @@ pub fn run(opts: &Options, mut emit: impl FnMut(&Report)) -> World {
         }
         emit(&observation);
     };
-    while world.tick < opts.ticks {
-        let mut n = opts.ticks - world.tick;
+    while world.tick < target {
+        let mut n = target - world.tick;
         if opts.report_every > 0 {
             n = n.min(opts.report_every - world.tick % opts.report_every);
         }
         stepper.advance(&mut world, n);
-        if opts.report_every > 0 && world.tick % opts.report_every == 0 && world.tick < opts.ticks {
+        if opts.report_every > 0
+            && world.tick.is_multiple_of(opts.report_every)
+            && world.tick < target
+        {
             emit_report(&world);
         }
     }

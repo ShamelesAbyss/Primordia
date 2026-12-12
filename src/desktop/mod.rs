@@ -30,9 +30,13 @@ pub fn run(opts: &Options) -> Result<()> {
     {
         bail!("Darkfield grid exceeds safe desktop dimensions");
     }
-    let world = match opts.seed {
-        Some(seed) => World::from_seed(seed, opts.width, opts.height, None),
-        None => World::new(opts.width, opts.height, None),
+    let world = if let Some(path) = &opts.checkpoint_in {
+        crate::checkpoint::load(path)?
+    } else {
+        match opts.seed {
+            Some(seed) => World::from_seed(seed, opts.width, opts.height, None),
+            None => World::new(opts.width, opts.height, None),
+        }
     };
     let event_loop = EventLoop::new().context("create desktop event loop")?;
     let mut app = Observatory::new(world, opts.desktop_frames);
@@ -48,6 +52,9 @@ pub fn run(opts: &Options) -> Result<()> {
             "Darkfield verified presentation: frames={} ticks={} seed={:#x} field={}x{}",
             app.presented, app.world.tick, app.world.seed, app.world.w, app.world.h
         );
+    }
+    if let Some(path) = &opts.checkpoint_out {
+        crate::checkpoint::save_new(path, &app.world)?;
     }
     Ok(())
 }

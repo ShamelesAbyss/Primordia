@@ -5,6 +5,7 @@
 
 pub mod bestiary;
 pub mod census;
+pub mod checkpoint;
 pub mod chronicle;
 pub mod classic_lenia;
 pub mod cli;

@@ -64,6 +64,30 @@ jobs:
           key: darkfield
       - run: cargo test --locked --release --features desktop --lib
       - run: cargo build --locked --release --features desktop
+      - name: Verify the actual Windows native surface
+        shell: pwsh
+        env:
+          WGPU_BACKEND: dx12
+          PRIMORDIA_GPU_FALLBACK_ADAPTER: 1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Start-Process -FilePath .\target\release\primordia.exe -ArgumentList '--desktop','--seed','7','--size','132x72','--frames','12' -RedirectStandardOutput windows-presentation.txt -RedirectStandardError windows-renderer.txt -PassThru
+          try {
+            if (-not $app.WaitForExit(45000)) { throw 'Windows WGPU presentation timed out' }
+            Get-Content windows-renderer.txt,windows-presentation.txt
+            if ($app.ExitCode -ne 0) { throw "Windows native presentation failed: $($app.ExitCode)" }
+            if (-not (Select-String -Path windows-presentation.txt -Pattern 'frames=12 ticks=[1-9][0-9]* seed=0x7 field=132x72')) { throw 'No verified Windows native frames and ticks' }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: darkfield-windows-native-verification
+          path: |
+            windows-presentation.txt
+            windows-renderer.txt
+          if-no-files-found: warn
       - name: Smoke the built Windows binary and package a review artifact
         shell: pwsh
         run: |

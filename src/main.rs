@@ -67,13 +67,21 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Command::Headless(opts) => {
-            headless::run(&opts, |report| {
+            let emit = |report: &headless::Report| {
                 if opts.json {
                     println!("{}", serde_json::to_string(report).unwrap_or_default());
                 } else {
                     println!("{}", report.human());
                 }
-            });
+            };
+            let world = if let Some(path) = &opts.checkpoint_in {
+                headless::resume(primordia::checkpoint::load(path)?, &opts, emit)?
+            } else {
+                headless::run(&opts, emit)
+            };
+            if let Some(path) = &opts.checkpoint_out {
+                primordia::checkpoint::save_new(path, &world)?;
+            }
             return Ok(());
         }
         Command::Desktop(opts) => {
