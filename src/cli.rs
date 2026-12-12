@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::census::MAX_CENSUS_CELLS;
+
 /// What the binary should do after parsing arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -27,6 +29,8 @@ pub struct Options {
     pub json: bool,
     /// Print a report every N ticks in headless mode (0 = only at the end).
     pub report_every: u64,
+    /// Sample the population when emitting headless reports.
+    pub census: bool,
     /// Headless: simulate on the GPU backend (`--features gpu` builds).
     pub gpu: bool,
     /// GPU detail factor (1 = same grid as the CPU, 2-3 = finer grid).
@@ -42,6 +46,7 @@ impl Default for Options {
             height: 72,
             json: false,
             report_every: 0,
+            census: false,
             gpu: false,
             detail: 1,
         }
@@ -72,6 +77,7 @@ OPTIONS:
         --size <WxH>       Field size for headless mode [default: 132x72]
         --json             Headless report as JSON
         --every <N>        Headless: print a report every N ticks
+        --census           Headless: attach a tracked census to each report
         --gpu              Headless: run on the GPU backend (falls back to CPU)
         --detail <K>       Headless/diagnose GPU detail factor 1-3 [default: 1]
         --gpu-diagnose     Probe the GPU, verify GPU == CPU, benchmark both, exit
@@ -125,6 +131,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             "-V" | "--version" => return Ok(Command::Version),
             "--headless" => headless = true,
             "--json" => opts.json = true,
+            "--census" => opts.census = true,
             "--gpu" => opts.gpu = true,
             "--detail" => {
                 let k = parse_u64(&flag, value())?;
@@ -143,6 +150,19 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
                 opts.height = h;
             }
             other => return Err(CliError(format!("unknown argument '{other}'\n\n{USAGE}"))),
+        }
+    }
+
+    if opts.census {
+        if !headless || diagnose {
+            return Err(CliError(
+                "--census requires --headless and cannot be used with --gpu-diagnose".into(),
+            ));
+        }
+        if opts.width.saturating_mul(opts.height) > MAX_CENSUS_CELLS {
+            return Err(CliError(format!(
+                "--census supports up to {MAX_CENSUS_CELLS} reported cells"
+            )));
         }
     }
 

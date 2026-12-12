@@ -108,3 +108,30 @@ fn bad_args_exit_with_code_2() {
         );
     }
 }
+
+#[test]
+fn headless_census_is_opt_in_and_budgeted() {
+    let out = primordia(&["--headless", "--census", "--json", "-s", "7", "-t", "0"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sample: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sample["census"]["status"], "observed");
+    assert!(sample["census"]["observation"]["previous_tick"].is_null());
+    assert!(
+        sample["census"]["observation"]["candidates"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    for args in [
+        &["--census"][..],
+        &["--headless", "--census", "--size", "264x144", "-t", "0"],
+    ] {
+        let out = primordia(args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--census"));
+    }
+}

@@ -82,10 +82,11 @@ with periodic boundaries.
 
 **Noise.** $\xi_c(\mathbf{x}, t) \in [-1, 1]$ is a pure function of
 `(seed, tick, x, y, c)`: a SplitMix64-style integer hash (`deterministic_noise`).
-It contains no hidden RNG state, so identical seeds give bitwise-identical
-universes on every platform and thread count. The rayon partition only
-changes *which thread* computes a row, never the order of floating-point
-operations within a cell.
+The noise term contains no hidden RNG state. Seeded CPU runs are tested
+for bitwise repeatability on the same build/backend. Rayon only changes
+which thread computes a row, not the arithmetic order within a cell.
+Cross-platform bitwise equality is not promised: floating-point growth,
+compiler choices, or a GPU backend can produce small numerical differences.
 
 **Reseeding.** Every 2400 ticks, if the field is not exactly zero, fresh
 matter is sprinkled in (§3).
@@ -235,15 +236,12 @@ rule:
 - $\mu \mathrel{+}= \mathcal{U}(\pm\varepsilon)$;
 - $\sigma \mathrel{+}= 0.35\,\mathcal{U}(\pm\varepsilon)$;
 - $h \mathrel{+}= 2\,\mathcal{U}(\pm\varepsilon)$, re-clamped to the ranges in §2;
-- each tap has an 18% chance of $w \mathrel{+}= 0.15\,\mathcal{U}(\pm\varepsilon)$
-  (floored at 0), after which taps are renormalized to $\sum w = 1$.
-
-  <!-- TODO(root): known issue. `normalize_taps` zeroes negative taps, so
-  mutation and breeding erase the signed (inhibitory) kernel structure that
-  `Rule::random` creates with sum|w| = 1. Loading a genome without mutation
-  preserves it. Update this paragraph once genome.rs is fixed. -->
-  Because world kernels are signed, this step currently discards their
-  inhibitory taps (a known issue).
+- each tap has an 18% chance of $w \mathrel{+}= 0.15\,\mathcal{U}(\pm\varepsilon)$.
+  It is not floored at zero. Mutation and breeding normalize by
+  $\sum |w| = 1$, just like procedural kernels. Strong inhibitory taps can
+  survive inheritance; a coefficient can still legitimately cross zero or
+  cancel in a blend. Nonfinite coefficients become zero and a nonempty
+  all-zero kernel falls back to uniform positive weights.
 
 Then:
 

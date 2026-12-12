@@ -61,6 +61,10 @@ use std::f64::consts::TAU;
 
 use crate::world::World;
 
+/// Limit for the opt-in headless census while association considers all pairs.
+/// The simulation is independent of this observer budget.
+pub const MAX_CENSUS_CELLS: usize = 32 * 1024;
+
 /// Sentinel label for cells that do not belong to any (kept) component.
 pub const NO_LABEL: u32 = u32::MAX;
 

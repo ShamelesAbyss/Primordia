@@ -103,3 +103,45 @@ fn zero_ticks_reports_initial_state() {
     assert_eq!(world.tick, 0);
     assert_eq!(reports[0]["seed"].as_u64(), Some(9));
 }
+
+#[test]
+fn census_is_seeded_and_does_not_change_field_or_default_reports() {
+    let mut observed = opts(7, 12, 48, 32);
+    observed.report_every = 5;
+    let (plain, field) = run(&observed);
+    observed.census = true;
+    let (samples, sampled_field) = run(&observed);
+    assert_eq!(samples, run(&observed).0);
+    assert_eq!(field.cells, sampled_field.cells);
+    assert_eq!(field.tick, sampled_field.tick);
+    for ((i, sample), expected) in samples.iter().enumerate().zip(plain) {
+        let mut base = sample.clone();
+        base.as_object_mut().unwrap().remove("census");
+        assert_eq!(base, expected);
+        assert_eq!(sample["census"]["status"], "observed");
+        let data = &sample["census"]["observation"];
+        assert_eq!(data["previous_tick"].as_u64(), [None, Some(5), Some(10)][i]);
+        let candidates = data["candidates"].as_u64().unwrap();
+        let counts = data["dominant_channel_counts"].as_array().unwrap();
+        assert_eq!(counts.len(), field.channels);
+        assert_eq!(
+            counts.iter().map(|v| v.as_u64().unwrap()).sum::<u64>(),
+            candidates
+        );
+        assert!(data["covered_cells"].as_u64().unwrap() <= 48 * 32);
+        if i == 0 {
+            for event in ["births", "deaths", "fissions", "fusions"] {
+                assert_eq!(data[event], 0, "the baseline should not count {event}");
+            }
+        }
+    }
+}
+
+#[test]
+fn library_reports_oversized_observer_without_running_it() {
+    let mut o = opts(7, 0, 256, 129);
+    o.census = true;
+    let (samples, _) = run(&o);
+    assert_eq!(samples[0]["census"]["status"], "field_too_large");
+    assert_eq!(samples[0]["census"]["max_cells"], 32768);
+}

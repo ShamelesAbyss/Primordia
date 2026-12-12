@@ -613,7 +613,7 @@ fn blend_rule(
 
     for tap in &mut taps {
         if rng.gen_bool(0.20) {
-            tap.weight = (tap.weight + rng.gen_range(-strength..strength) * 0.12).max(0.0);
+            tap.weight += rng.gen_range(-strength..strength) * 0.12;
         }
     }
     normalize_taps(&mut taps);
@@ -643,7 +643,7 @@ fn mutate_rules(snapshot: &mut GenomeSnapshot, rng: &mut StdRng, strength: f32) 
 
         for tap in &mut rule.taps {
             if rng.gen_bool(0.18) {
-                tap.weight = (tap.weight + rng.gen_range(-strength..strength) * 0.15).max(0.0);
+                tap.weight += rng.gen_range(-strength..strength) * 0.15;
             }
         }
 
@@ -672,20 +672,20 @@ fn mutate_rules(snapshot: &mut GenomeSnapshot, rng: &mut StdRng, strength: f32) 
     }
 }
 
-/// Normalize tap weights so they are finite, non-negative and sum to 1.
-/// Degenerate inputs (all zero, negative or non-finite) fall back to uniform
-/// weights instead of producing an all-zero kernel.
+/// Normalize the signed kernel by its L1 norm, matching generated world rules.
+/// Invalid coefficients become zero; a nonempty all-zero kernel gets a
+/// uniform positive fallback. Accumulate in f64 to avoid f32 overflow.
 pub(crate) fn normalize_taps(taps: &mut [KernelTapGenome]) {
     if taps.is_empty() {
         return;
     }
     for tap in taps.iter_mut() {
-        if !tap.weight.is_finite() || tap.weight < 0.0 {
+        if !tap.weight.is_finite() {
             tap.weight = 0.0;
         }
     }
-    let total = taps.iter().map(|tap| tap.weight).sum::<f32>();
-    if total <= 1e-6 || !total.is_finite() {
+    let total: f64 = taps.iter().map(|tap| f64::from(tap.weight).abs()).sum();
+    if total == 0.0 {
         let uniform = 1.0 / taps.len() as f32;
         for tap in taps {
             tap.weight = uniform;
@@ -693,7 +693,7 @@ pub(crate) fn normalize_taps(taps: &mut [KernelTapGenome]) {
         return;
     }
     for tap in taps {
-        tap.weight /= total;
+        tap.weight = (f64::from(tap.weight) / total) as f32;
     }
 }
 
@@ -862,12 +862,9 @@ mod tests {
                 r.weight
             );
             if !r.taps.is_empty() {
-                let sum: f32 = r.taps.iter().map(|t| t.weight).sum();
-                assert!((sum - 1.0).abs() < 1e-4, "rule {i}: taps sum to {sum}");
-                assert!(r
-                    .taps
-                    .iter()
-                    .all(|t| t.weight.is_finite() && t.weight >= 0.0));
+                let norm: f32 = r.taps.iter().map(|t| t.weight.abs()).sum();
+                assert!((norm - 1.0).abs() < 1e-4, "rule {i}: tap L1 norm {norm}");
+                assert!(r.taps.iter().all(|t| t.weight.is_finite()));
             }
         }
         assert!(g
@@ -924,25 +921,51 @@ mod tests {
     }
 
     #[test]
-    fn normalize_taps_guarantees() {
-        let mut t = taps(&[1.0, 3.0]);
-        normalize_taps(&mut t);
-        assert!((t[0].weight - 0.25).abs() < 1e-6 && (t[1].weight - 0.75).abs() < 1e-6);
-
-        // Degenerate: all zero / negative / NaN -> uniform, never all-zero.
-        for bad in [
-            [0.0, 0.0, 0.0],
-            [-1.0, -2.0, 0.0],
-            [f32::NAN, 0.0, f32::INFINITY],
+    fn normalize_taps_preserves_sign_and_handles_invalid_values() {
+        for (input, expected) in [
+            ([1.0, -3.0, 0.0], [0.25, -0.75, 0.0]),
+            ([-1.0, -3.0, f32::NAN], [-0.25, -0.75, 0.0]),
+            ([f32::MAX, -f32::MAX, f32::INFINITY], [0.5, -0.5, 0.0]),
+            ([0.0, f32::NAN, f32::INFINITY], [1.0 / 3.0; 3]),
+            ([0.0, f32::MIN_POSITIVE, 0.0], [0.0, 1.0, 0.0]),
         ] {
-            let mut t = taps(&bad);
-            normalize_taps(&mut t);
-            let sum: f32 = t.iter().map(|t| t.weight).sum();
-            assert!((sum - 1.0).abs() < 1e-5, "{bad:?} -> {sum}");
+            let mut kernel = taps(&input);
+            normalize_taps(&mut kernel);
+            let weights: Vec<_> = kernel.iter().map(|tap| tap.weight).collect();
+            assert_eq!(weights, expected, "{input:?}");
         }
 
-        let mut empty: Vec<KernelTapGenome> = Vec::new();
+        let mut empty = Vec::new();
         normalize_taps(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn mutation_and_breeding_retain_inhibitory_taps() {
+        for seed in 0..64 {
+            let mut a = sample_snapshot(seed, 13, 0.1);
+            let mut b = sample_snapshot(seed + 1, 13, 0.2);
+            for rule in &mut a.rules {
+                rule.taps = taps(&[0.25, -0.55, 0.2]);
+            }
+            for rule in &mut b.rules {
+                rule.taps = taps(&[0.2, -0.5, 0.3]);
+            }
+
+            let child = breed_snapshots("signed-a", &a, "signed-b", &b, seed, true);
+            let mut rng = StdRng::seed_from_u64(seed);
+            mutate_rules(&mut a, &mut rng, 0.085);
+            for descendant in [&a, &child] {
+                assert_valid(descendant);
+                assert!(
+                    descendant.rules.iter().all(|rule| {
+                        rule.taps.iter().any(|tap| tap.weight < 0.0)
+                            && rule.taps.iter().any(|tap| tap.weight > 0.0)
+                    }),
+                    "seed {seed} lost signed kernel structure"
+                );
+            }
+        }
     }
 
     #[test]
