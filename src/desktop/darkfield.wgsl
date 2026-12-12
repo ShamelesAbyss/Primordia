@@ -4,7 +4,7 @@ struct View {
     coverage: vec2f,
     texel: vec2f,
     interpolate: u32,
-    pad: u32,
+    phase_optics: u32,
 }
 
 @group(0) @binding(0) var cells: texture_2d<f32>;
@@ -48,6 +48,29 @@ fn fragment_main(input: Vertex) -> @location(0) vec4f {
     let edge = min(0.7, length(vec2f(dx, dy)));
     let gloss = max(0.0, -0.6 * dx - 0.8 * dy);
     let veil = margin * (1.2 - 0.6 * length(uv - 0.5));
+    if view.phase_optics != 0u {
+        // Hue comes from the direction of the measured presentation
+        // gradient, not from a species label. Far-field samples make the
+        // directional optical halo wider without increasing the grid.
+        let gradient = vec2f(dx, dy);
+        let angle = atan2(dy, dx + 0.000001);
+        let film = 0.52 + 0.48 * cos(vec3f(1.2, 3.0, 5.1) + angle + 7.0 * s.a);
+        let d = 2.5 * view.texel;
+        let a = textureSampleLevel(cells, optical, uv + d, 0.0).a;
+        let b = textureSampleLevel(cells, optical, uv - d, 0.0).a;
+        let c = textureSampleLevel(cells, optical, uv + vec2f(d.x, -d.y), 0.0).a;
+        let e = textureSampleLevel(cells, optical, uv + vec2f(-d.x, d.y), 0.0).a;
+        let surround = 0.25 * (a + b + c + e);
+        let contrast = s.a - surround;
+        let rim = smoothstep(0.018, 0.55, length(gradient));
+        let halo = smoothstep(0.018, 0.34, max(0.0, -contrast));
+        let body = s.rgb * (0.40 + 1.9 * max(0.0, contrast));
+        let membrane = 0.46 * rim * film;
+        let spill = 0.18 * halo * vec3f(0.52, 0.16, 1.0);
+        let light = body + membrane + spill;
+        let mapped = light / (1.0 + light);
+        return vec4f(mapped + 0.42 * veil, 1.0);
+    }
     let color = s.rgb * (1.05 + 0.75 * edge) + gloss * vec3f(0.10, 0.30, 0.38);
     return vec4f(color + veil, 1.0);
 }

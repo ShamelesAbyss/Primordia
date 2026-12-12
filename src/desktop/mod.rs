@@ -110,6 +110,7 @@ struct Camera {
     center: [f32; 2],
     zoom: f32,
     smooth: bool,
+    phase_optics: bool,
 }
 
 impl Default for Camera {
@@ -118,6 +119,7 @@ impl Default for Camera {
             center: [0.5, 0.5],
             zoom: 1.0,
             smooth: true,
+            phase_optics: false,
         }
     }
 }
@@ -349,10 +351,10 @@ impl Observatory {
     }
 
     fn title(&self) -> String {
-        let view = if self.camera.smooth {
-            "smooth"
-        } else {
-            "cells"
+        let view = match (self.camera.smooth, self.camera.phase_optics) {
+            (false, _) => "cells",
+            (true, false) => "smooth",
+            (true, true) => "phase contrast",
         };
         let mode = if self.paused { "PAUSED" } else { "live" };
         let inspected = self
@@ -367,7 +369,7 @@ impl Observatory {
             ""
         };
         format!(
-            "Primordia | Darkfield · {mode} · {:#x} / tick {} · {:.1}× {view} · {} · {} pace{inspected}{model_note}{atlas_note} | Space pause · N step · P palette · L cells{atlas_controls}",
+            "Primordia | Darkfield · {mode} · {:#x} / tick {} · {:.1}× {view} · {} · {} pace{inspected}{model_note}{atlas_note} | Space pause · N step · P palette · L cells · O optics{atlas_controls}",
             self.scene.seed(), self.scene.tick(), self.camera.zoom, self.palette.scheme.name(), self.cadence.label()
         )
     }
@@ -410,6 +412,10 @@ impl Observatory {
             }
             Key::Character("e" | "E") => self.atlas.export(),
             Key::Character("l" | "L") => self.camera.smooth = !self.camera.smooth,
+            Key::Character("o" | "O") => {
+                self.camera.phase_optics = !self.camera.phase_optics;
+                self.camera.smooth = true;
+            }
             Key::Character("0") => self.camera = Camera::default(),
             Key::Character("+" | "=") => self.camera.zoom_by(1.2),
             Key::Character("-") => self.camera.zoom_by(1.2f32.recip()),

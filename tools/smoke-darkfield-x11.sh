@@ -105,6 +105,17 @@ import -window "$window" "$out/darkfield.png"
 # Confirm capture includes actual colored pixels, not a blank compositor image.
 colors=$(identify -format '%k' "$out/darkfield.png")
 test "$colors" -gt 40
+frozen=$(test_title 'PAUSED')
+frozen_tick=$(sed -E 's/.*\/ tick ([0-9]+).*/\1/' <<<"$frozen")
+press o
+test_title "PAUSED.*tick $frozen_tick ·.*phase contrast"
+import -window "$window" "$out/lumen-veil.png"
+phase_pixels="$(compare -metric AE "$out/darkfield.png" "$out/lumen-veil.png" null: 2>&1 || test "$?" -eq 1)"
+test "$phase_pixels" -gt 1000
+press o
+test_title "PAUSED.*tick $frozen_tick ·.*smooth"
+import -window "$window" "$out/lumen-return.png"
+compare -metric AE "$out/darkfield.png" "$out/lumen-return.png" null:
 press Escape
 for _ in {1..20}; do
     if ! kill -0 "$pid" 2>/dev/null; then break; fi

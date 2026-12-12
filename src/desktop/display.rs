@@ -16,7 +16,7 @@ struct View {
     coverage: [f32; 2],
     texel: [f32; 2],
     smooth: u32,
-    pad: u32,
+    phase_optics: u32,
 }
 
 #[repr(C)]
@@ -369,7 +369,7 @@ impl Display {
             ),
             texel: [1.0 / self.grid.0 as f32, 1.0 / self.grid.1 as f32],
             smooth: u32::from(camera.smooth),
-            pad: 0,
+            phase_optics: u32::from(camera.phase_optics),
         };
         self.queue
             .write_buffer(&self.view, 0, bytemuck::bytes_of(&view_data));

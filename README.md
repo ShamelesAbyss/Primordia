@@ -93,7 +93,7 @@ cargo run --release --locked --features desktop -- --desktop --seed 7
 See [Darkfield controls and native verification](docs/research/DARKFIELD.md)
 and [Glass Archive](docs/research/GLASS-ARCHIVE.md) for resuming a world.
 The [Specimen Atlas](docs/research/SPECIMEN-ATLAS.md) tracks sampled candidates in the window and can export their measured shapes.
-The existing terminal and headless modes remain available.
+The existing terminal and headless modes remain available. Press **O** for [Lumen Veil](docs/research/LUMEN-VEIL.md) phase-contrast optics, or **L** for the underlying cells.
 
 Add `--resident` to try [Marrowlight](docs/research/MARROWLIGHT.md): the
 native window draws directly from the GPU-simulated field, with no
