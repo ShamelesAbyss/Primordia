@@ -4,6 +4,17 @@ All notable changes to Primordia are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] | Apotheosis
+
+- Darkfield native desktop observatory and Lumen Veil optics, alongside the terminal and headless modes.
+- Glass Archive exact seeded CPU checkpoints and Specimen Atlas observation exports.
+- Tidal Lens conservative transport experiment, with a matched diffusion control and Manyfold surveys.
+- Pulse Weave CPU scratch reuse and Marrowlight opt-in direct GPU simulation and presentation.
+- Starlung adaptive native pacing, bounded telemetry and quiet/balanced/rapid modes.
+- Signed kernels retain inhibitory weights during mutation and breeding.
+
+See the [Apotheosis release notes](docs/releases/v0.4.0.md).
+
 ## [0.3.0] - 2026-12-10
 
 ### Fixed

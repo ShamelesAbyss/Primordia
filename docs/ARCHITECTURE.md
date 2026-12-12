@@ -4,8 +4,8 @@ Primordia is one Cargo package that produces two things:
 
 - a **library** (`src/lib.rs`), which holds all simulation, analysis and
   persistence logic;
-- a thin **binary** (`src/main.rs`), which adds the terminal UI and the
-  command-line entry point.
+- a thin **binary** (`src/main.rs`), which adds terminal interaction and the
+  command-line entry point, including the optional native window.
 
 Everything that matters for reproducibility lives in the library, so the
 integration tests and the headless mode exercise the same code that the TUI
@@ -23,13 +23,14 @@ runs.
 | `bestiary` | Catalogue of notable specimens with tags (motile, polychromatic, …), rarity and promotion logic. | `Bestiary`, `BestiaryEntry` |
 | `cli` | Dependency-free argument parser. | `parse`, `Command`, `Options` |
 | `headless` | Runs a world without a terminal and reports JSON or human-readable stats. | `run`, `report`, `Report` |
-| `gpu` | Optional wgpu backend: persistent device, resident ping-pong state, batched CPU-exact compute (see [GPU.md](GPU.md)). Compiled to a stub without `--features gpu`. | `GpuSim`, `probe_gpu` |
+| `gpu` | Optional wgpu backend: persistent device, resident ping-pong state, batched, CPU-equivalent compute within floating-point tolerance (see [GPU.md](GPU.md)). Compiled to a stub without `--features gpu`. | `GpuSim`, `ResidentSim`, `probe_gpu` |
 | `detail` | GPU detail mode: refine kernels/grid by k, lift CPU edits, box-filter for display. | `DetailField`, `refine_rule` |
 | `diagnose` | `--gpu-diagnose`: adapter probe, CPU-vs-GPU parity, throughput. | `run` |
 
-<!-- TODO(root): add rows for the cosmos (physics laws), multiverse and
-Flow Lenia modules once agent/cosmos, agent/multiverse and the Flow Lenia work
-are merged. -->
+| `desktop` | Native Darkfield window, camera, optical WGPU presentation, cadence and specimen selection. | `run`, `Cadence` |
+| `checkpoint` | Versioned CPU-world state, exact RNG replay and no-clobber saves. | `load`, `save_new` |
+| `tidal` | Separate conservative finite-volume transport and diffusion control. | `Field`, `Transport` |
+| `survey` | Bounded comparative Tidal/diffusion experiments across independent seeds. | `Plan`, `run` |
 
 Dependencies between modules point downward, and there are no cycles:
 
@@ -49,7 +50,7 @@ classic_lenia ──► (none)
 
 ```
               ┌──────────── World ─────────────┐
- seed ──► StdRng ──► rules (from,to,K,μ,σ,h)   │
+ seed ──► ChaCha12 ──► rules (from,to,K,μ,σ,h)   │
               │      cells  [W×H×C f32]        │
               │                                │
  step():      │  pad cells (halo = max reach)  │
@@ -69,8 +70,22 @@ classic_lenia ──► (none)
           census::Census::observe_field  (organisms, events, diversity)
 ```
 
-<!-- TODO(root): census is implemented and tested but not yet wired into
-the TUI or headless output; update the arrow above once it is. -->
+Headless Census is opt-in. On the default native CPU path, Specimen Atlas
+uses a bounded background sample and does not mutate field state. Both
+surfaces report numerical candidates, not biological species.
+
+### Native window (`desktop`)
+
+```
+CPU Lenia / Tidal -> encode optical texels -> texture -> WGPU presentation
+Resident GPU Lenia -> read-only storage buffer -> optical compute texture -> presentation
+```
+
+The resident path uses one shared device/queue, not a CPU-visible texture
+for simulation. A full-field read occurs at a reseed or an explicit Rust
+snapshot, not ordinary frames. CPU checkpoints are versioned and remain
+separate from resident optics. Starlung changes wall-clock cadence, never
+scientific time per tick. Lumen Veil affects only presentation.
 
 ### Interactive loop (`main.rs`)
 

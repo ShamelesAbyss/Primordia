@@ -6,7 +6,8 @@ Darkfield's default remains the CPU simulation and WGPU renderer. Marrowlight
 is an opt-in alternate backend for a fresh, fixed-size Lenia world. Its WGPU
 simulation and native presentation share one adapter, device and queue.
 Lenia's current ping-pong buffer is projected into one optical texel per
-simulated site. The optical color is displayed through an sRGB view, with
+simulated site. The optical color is decoded to linear light and stored
+in a typed RGBA16F texture before normal surface color conversion, with
 the familiar palette, camera, paused single-step and cell selection.
 Selection tells you the coordinates, not measurements from a stale CPU field.
 
@@ -29,6 +30,12 @@ Selection tells you the coordinates, not measurements from a stale CPU field.
   fails, Darkfield can start in CPU mode from the untouched seed. A failure
   after GPU startup stops cleanly with a diagnostic; it does not silently
   restart the world from stale CPU data.
+
+The native initialization path uses unmapped uniform buffers and reports
+backend allocation errors before trying to draw. Hosted DX12 originally
+lost its device during mixed sRGB/storage resource initialization; the
+candidate instead uses a typed linear storage image, and CI tests fixed-seed
+compute parity separately from surface rendering.
 
 The native CI checks real window presentation through software Vulkan and
 hosted Windows DX12. Those runs check functioning execution and transfer

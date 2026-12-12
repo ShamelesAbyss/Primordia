@@ -4,7 +4,7 @@
 
 # Primordia
 
-**An artificial-life observatory inside your terminal.**
+**An artificial-life observatory for your desktop and terminal.**
 
 [![Release](https://img.shields.io/github/v/release/ShamelesAbyss/Primordia?style=flat-square&color=c77dff&label=release)](https://github.com/ShamelesAbyss/Primordia/releases/latest)
 [![CI](https://github.com/ShamelesAbyss/Primordia/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ShamelesAbyss/Primordia/actions/workflows/ci.yml)
@@ -21,7 +21,7 @@
 
 Primordia is a native Rust reinterpretation of [Lenia](https://github.com/Chakazul/Lenia): thirteen interacting continuous fields, procedurally sculpted kernels and a toroidal habitat where mathematical structures can emerge, move, fragment and disappear. Observe a new universe, intervene in its field, preserve its genome, and let earlier discoveries influence future runs.
 
-There is no desktop shell, browser engine, Python runtime or required GPU. The observatory is a single terminal program. Its complexity belongs to the universe inside it.
+The native Rust desktop window needs no browser engine or Python runtime. The CPU terminal and headless paths do not require a GPU. The complexity belongs to the universe inside the observatory.
 
 *The banner is original conceptual artwork, not a captured simulation frame.*
 
@@ -80,7 +80,7 @@ Use the default CPU build. These are source-build instructions, not a claim of v
 
 The interface includes seed-derived palettes, motion trails, relief and bloom lighting, a deep-sea backdrop, truecolor/256-color output, live telemetry and a mouse-controlled brush. Use `v` to change views and `P` to change palettes. Press `p` to export an ANSI snapshot and a PPM field image.
 
-### Darkfield native preview
+### Darkfield native observatory
 
 In the development build, Darkfield opens a Rust/WGPU window onto the CPU
 field. Pause and step the simulation, zoom and pan, select an individual

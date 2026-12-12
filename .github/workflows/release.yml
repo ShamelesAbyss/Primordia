@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)build, e.g. v0.1.0"
+        description: "Existing tag to audit. Manual runs only build artifacts; they do not publish."
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,15 +27,19 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
+            features: desktop
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
+            features: gpu
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
+            features: gpu
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
+            features: desktop
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
@@ -44,13 +48,19 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.97.1
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
+      - name: Verify project identity
+        if: env.TAG == 'v0.4.0'
+        run: python tools/check-primordia-identity.py
+
       - name: Build
-        run: cargo build --release --locked --features gpu --target ${{ matrix.target }}
+        # Historical manual audits keep the feature set used by their tags.
+        run: cargo build --release --locked --features ${{ env.TAG == 'v0.4.0' && matrix.features || 'gpu' }} --target ${{ matrix.target }}
 
       - name: Package (tar.gz)
         if: matrix.archive == 'tar.gz'
@@ -60,7 +70,9 @@ jobs:
           name="${BIN}-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${name}"
           cp "target/${{ matrix.target }}/release/${BIN}" "dist/${name}/"
-          cp README.md LICENSE.md "dist/${name}/"
+          for file in README.md LICENSE.md; do
+            git cat-file blob "HEAD:$file" >"dist/${name}/$file"
+          done
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           if command -v sha256sum >/dev/null; then
             (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
@@ -76,7 +88,10 @@ jobs:
           $name = "$env:BIN-$env:TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/$env:BIN.exe" "dist/$name/"
-          Copy-Item README.md, LICENSE.md "dist/$name/"
+          foreach ($file in @('README.md', 'LICENSE.md')) {
+            cmd.exe /d /c "git cat-file blob HEAD:$file > dist\$name\$file"
+            if ($LASTEXITCODE -ne 0) { throw "Could not unpack canonical $file" }
+          }
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
@@ -86,7 +101,9 @@ jobs:
         if: matrix.target != 'x86_64-apple-darwin' || runner.arch == 'X64'
         shell: bash
         run: |
-          "target/${{ matrix.target }}/release/${BIN}" --version
+          version=$("target/${{ matrix.target }}/release/${BIN}" --version)
+          echo "$version"
+          [[ "$version" == "primordia ${TAG#v}" ]]
           "target/${{ matrix.target }}/release/${BIN}" --headless --seed 7 --ticks 5 --size 32x16 --json
 
       - uses: actions/upload-artifact@v4
@@ -98,10 +115,16 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release
+    name: Publish GitHub Release on an explicit version tag
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -110,8 +133,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: Primordia ${{ github.event.inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          name: Primordia ${{ github.ref_name }}${{ github.ref_name == 'v0.4.0' && ' | Apotheosis' || '' }}
+          body_path: ${{ github.ref_name == 'v0.4.0' && 'docs/releases/v0.4.0.md' || '' }}
+          generate_release_notes: ${{ github.ref_name != 'v0.4.0' }}
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz

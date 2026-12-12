@@ -138,8 +138,15 @@ impl Display {
             height: h as u32,
             depth_or_array_layers: 1,
         };
-        let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
         let is_resident = resident.is_some();
+        // Use one typed linear texture for both UAV writes and sampled reads.
+        // Windows software DX12 did not survive the mixed linear/sRGB views
+        // of a storage texture; it lost the device during render allocation.
+        let format = if is_resident {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        };
         device.push_error_scope(wgpu::ErrorFilter::Internal);
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -149,25 +156,17 @@ impl Display {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: if is_resident {
-                wgpu::TextureFormat::Rgba8Unorm
-            } else {
-                srgb
-            },
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | if is_resident {
                     wgpu::TextureUsages::STORAGE_BINDING
                 } else {
                     wgpu::TextureUsages::COPY_DST
                 },
-            view_formats: if is_resident {
-                std::slice::from_ref(&srgb)
-            } else {
-                &[]
-            },
+            view_formats: &[],
         });
         let image = texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(srgb),
+            format: Some(format),
             usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
             ..Default::default()
         });

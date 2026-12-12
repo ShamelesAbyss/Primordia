@@ -81,3 +81,23 @@ report with and without the observer.
 3. **Tidal Lens:** test a separate conservative transport mode against a CPU
    reference, report mass residual and distinguish that field from the legacy
    engine. Proposed milestones, not shipped or named releases.
+
+## Integration ledger
+
+| Milestone | What can be reproduced |
+|---|---|
+| First Light | Fixed-seed baseline, signed-kernel preservation, bounded headless Census (above). |
+| [Darkfield](DARKFIELD.md) | Native Rust/WGPU window and camera; CPU/Tidal rendering and terminal/headless compatibility. |
+| [Glass Archive](GLASS-ARCHIVE.md) | Tested versioned CPU save/reopen, exact RNG restoration and no-clobber writes. |
+| [Tidal Lens](TIDAL-LENS.md) | Closed-domain conservative transport compared with diffusion; raw mass accounting and rejected lattice behavior. |
+| [Specimen Atlas](SPECIMEN-ATLAS.md) | Interactive candidates and measurements with opt-in, non-destructive export. |
+| [Manyfold](MANYFOLD.md) | Reproducible 12-pair survey, exact one/four-worker agreement and bounded parallelism. |
+| [Pulse Weave](PULSE-WEAVE.md) | 54 interleaved trials; 7–13% default-grid CPU gain, unchanged seeded outputs. |
+| [Marrowlight](MARROWLIGHT.md) | Direct simulation-to-render path; real field transfers counted, CPU comparison fixtures. |
+| [Starlung](STARLUNG.md) | Independent adaptive pacing and 36 measured native software-renderer runs. |
+| [Lumen Veil](LUMEN-VEIL.md) | Reversible, read-only phase-contrast optics with matched native captures. |
+
+These are successive engineering and research results, not premade
+organism behaviors. Hardware-specific acceleration, GPU Atlas/replay and
+long-term open-ended evolution remain incomplete. The 0.4.0 candidate is
+for review, not a published release. See the [Windows acceptance procedure](APOTHEOSIS-ACCEPTANCE.md).
