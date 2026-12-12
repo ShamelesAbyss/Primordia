@@ -7,7 +7,6 @@ use crate::{
 use anyhow::{anyhow, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use std::sync::{Arc, Mutex};
-use wgpu::util::DeviceExt;
 use winit::{dpi::PhysicalSize, window::Window};
 
 #[repr(C)]
@@ -95,7 +94,11 @@ impl Display {
         let (device, queue, resident) = if let Some(world) = resident_world {
             let mut limits = GpuSim::device_limits(&adapter);
             limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
-            let sim = GpuSim::from_adapter(&adapter, limits).map_err(|e| anyhow!("{e}"))?;
+            // Native grids are bounded. Avoid staging/heap blocks intended
+            // for long high-throughput compute jobs on integrated adapters
+            // and Windows' software DX12 driver.
+            let sim = GpuSim::from_adapter(&adapter, limits, wgpu::MemoryHints::MemoryUsage)
+                .map_err(|e| anyhow!("{e}"))?;
             let (device, queue) = sim.presentation_device();
             let resident = sim.into_resident(world).map_err(|e| anyhow!("{e}"))?;
             (device, queue, Some(resident))
@@ -137,6 +140,8 @@ impl Display {
         };
         let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
         let is_resident = resident.is_some();
+        device.push_error_scope(wgpu::ErrorFilter::Internal);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Darkfield cell colors"),
@@ -172,11 +177,7 @@ impl Display {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let view = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Darkfield view transform"),
-            contents: bytemuck::bytes_of(&View::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let view = uniform_buffer::<View>(&device, "Darkfield view transform");
         let shader = device.create_shader_module(wgpu::include_wgsl!("darkfield.wgsl"));
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Darkfield optical shader"),
@@ -226,7 +227,10 @@ impl Display {
             .as_ref()
             .map(|sim| Projector::new(&device, &texture, sim))
             .transpose();
-        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+        let validation = pollster::block_on(device.pop_error_scope());
+        let oom = pollster::block_on(device.pop_error_scope());
+        let internal = pollster::block_on(device.pop_error_scope());
+        if let Some(error) = internal.or(oom).or(validation) {
             return Err(anyhow!("Darkfield render setup: {error}"));
         }
         let projector = projector?;
@@ -403,6 +407,18 @@ impl Display {
     }
 }
 
+// Both uniforms are written before their first render use. Unmapped
+// allocations let the error scope catch creation errors before a backend
+// helper attempts get_mapped_range on an invalid resource.
+fn uniform_buffer<T: Pod>(device: &wgpu::Device, label: &'static str) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: std::mem::size_of::<T>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 impl Projector {
     fn new(device: &wgpu::Device, texture: &wgpu::Texture, sim: &ResidentSim) -> Result<Self> {
         let (buffers, _) = sim.presentation_state().map_err(|e| anyhow!("{e}"))?;
@@ -410,11 +426,7 @@ impl Projector {
             usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
             ..Default::default()
         });
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Marrowlight optical settings"),
-            contents: bytemuck::bytes_of(&Optical::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let uniforms = uniform_buffer::<Optical>(device, "Marrowlight optical settings");
         let shader = device.create_shader_module(wgpu::include_wgsl!("marrowlight.wgsl"));
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Marrowlight per-cell projection"),

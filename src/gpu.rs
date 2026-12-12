@@ -227,7 +227,7 @@ mod imp {
             });
             let adapter = request_adapter(&instance).ok_or("no GPU adapter found")?;
             let limits = Self::device_limits(&adapter);
-            Self::from_adapter(&adapter, limits)
+            Self::from_adapter(&adapter, limits, wgpu::MemoryHints::Performance)
         }
 
         pub(crate) fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
@@ -249,13 +249,14 @@ mod imp {
         pub(crate) fn from_adapter(
             adapter: &wgpu::Adapter,
             limits: wgpu::Limits,
+            memory_hints: wgpu::MemoryHints,
         ) -> Result<Self, String> {
             let (device, queue) = pollster::block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("Primordia device"),
                     required_features: wgpu::Features::empty(),
                     required_limits: limits.clone(),
-                    memory_hints: wgpu::MemoryHints::Performance,
+                    memory_hints,
                 },
                 None,
             ))
@@ -726,6 +727,13 @@ mod imp {
             self.readbacks = 0;
             self.submits = 0;
             let halo = self.sync_in(&world)?;
+            // Flush setup writes before creating presentation resources. Let a
+            // failed allocator/device report its real setup error, not a later
+            // render bind to an invalid buffer.
+            let upload = self.queue.submit([]);
+            self.device
+                .poll(wgpu::Maintain::WaitForSubmissionIndex(upload));
+            self.check_health()?;
             Ok(ResidentSim {
                 sim: self,
                 world,
