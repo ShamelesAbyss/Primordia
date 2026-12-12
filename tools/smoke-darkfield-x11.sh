@@ -4,7 +4,11 @@ set -euo pipefail
 bin=${1:?supply the built primordia binary}
 out=${2:?supply the output directory}
 mkdir -p "$out"
-timeout 45s "$bin" --desktop --seed 7 --size 132x72 --frames 12 > "$out/presentation.txt" 2>&1
+timeout 45s "$bin" --desktop --seed 7 --size 132x72 --frames 12 > "$out/presentation.txt" 2>&1 || {
+    status=$?
+    cat "$out/presentation.txt" >&2
+    exit "$status"
+}
 grep -Eq 'Darkfield verified presentation: frames=12 ticks=[1-9][0-9]* seed=0x7 field=132x72' "$out/presentation.txt"
 
 "$bin" --desktop --seed 7 --size 132x72 > "$out/interactive.txt" 2>&1 &

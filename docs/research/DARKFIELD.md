@@ -10,7 +10,8 @@ target/release/primordia --desktop --seed 7 --size 132x72
 ```
 
 On Windows use `target\release\primordia.exe` with those same arguments.
-On Linux this initial feature uses X11 (including XWayland where available).
+On Linux this initial feature uses X11 (including XWayland where available)
+and needs the X11 keyboard runtime (e.g. Debian/Ubuntu's `libxkbcommon-x11-0`).
 
 | Input | Effect |
 |---|---|
