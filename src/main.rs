@@ -67,6 +67,15 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Command::Headless(opts) => {
+            if let Some(plan) = opts.survey_plan() {
+                let summary = plan.run()?;
+                if opts.json {
+                    println!("{}", serde_json::to_string(&summary)?);
+                } else {
+                    println!("{}", summary.human());
+                }
+                return Ok(());
+            }
             if let Some(transport) = opts.tidal {
                 let seed = opts.seed.unwrap_or_else(primordia::tidal::seed_from_clock);
                 let mut field =

@@ -114,6 +114,8 @@ biological life.
 [Tidal Lens](docs/research/TIDAL-LENS.md) is a separate experimental
 mass-transport model with a matched diffusion control. It is not an
 implementation of Flow-Lenia and does not replace Primordia’s default laws.
+[Manyfold](docs/research/MANYFOLD.md) runs matched controls across multiple
+independent seeds with an explicit CPU and memory budget.
 
 ### Controls
 

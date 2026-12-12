@@ -3,6 +3,7 @@
 use std::{fmt, path::PathBuf};
 
 use crate::census::MAX_CENSUS_CELLS;
+use crate::survey;
 use crate::tidal::{self, Transport};
 
 /// What the binary should do after parsing arguments.
@@ -40,6 +41,8 @@ pub struct Options {
     pub checkpoint_out: Option<PathBuf>,
     pub tidal: Option<Transport>,
     pub atlas_out: Option<PathBuf>,
+    pub survey_pairs: Option<usize>,
+    pub survey_workers: Option<usize>,
     /// Headless: simulate on the GPU backend (`--features gpu` builds).
     pub gpu: bool,
     /// GPU detail factor (1 = same grid as the CPU, 2-3 = finer grid).
@@ -61,9 +64,24 @@ impl Default for Options {
             checkpoint_out: None,
             tidal: None,
             atlas_out: None,
+            survey_pairs: None,
+            survey_workers: None,
             gpu: false,
             detail: 1,
         }
+    }
+}
+
+impl Options {
+    pub fn survey_plan(&self) -> Option<survey::Plan> {
+        Some(survey::Plan {
+            first_seed: self.seed.unwrap_or(1),
+            pairs: self.survey_pairs?,
+            width: self.width,
+            height: self.height,
+            ticks: self.ticks,
+            workers: self.survey_workers.unwrap_or(2),
+        })
     }
 }
 
@@ -91,6 +109,8 @@ OPTIONS:
         --frames <N>       Desktop smoke test: exit after N presented frames
         --tidal            Experimental closed conservative transport (headless or desktop)
         --tidal-control    Matched diffusion-only control (same initial field)
+        --survey <N>      Headless Manyfold matched transport survey of N consecutive seeds
+        --workers <N>     Manyfold worker count, 1-4 [default: 2]
         --atlas-out <PATH> Darkfield: enable Specimen Atlas and export a new report with E
     -t, --ticks <N>        Ticks to simulate in headless mode [default: 600]
         --size <WxH>       Field size for headless mode [default: 132x72]
@@ -164,6 +184,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
                     Transport::Diffusion
                 });
             }
+            "--survey" | "--workers" => {
+                let count = usize::try_from(parse_u64(&flag, value())?)
+                    .map_err(|_| CliError(format!("{flag} value is too large")))?;
+                if flag == "--survey" {
+                    opts.survey_pairs = Some(count);
+                } else {
+                    opts.survey_workers = Some(count);
+                }
+            }
             "--frames" => {
                 let frames = parse_u64(&flag, value())?;
                 if !(1..=600).contains(&frames) {
@@ -205,6 +234,25 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             }
             other => return Err(CliError(format!("unknown argument '{other}'\n\n{USAGE}"))),
         }
+    }
+    if let Some(plan) = opts.survey_plan() {
+        if !headless
+            || desktop
+            || diagnose
+            || opts.gpu
+            || opts.detail != 1
+            || opts.tidal.is_some()
+            || opts.census
+            || opts.checkpoint_in.is_some()
+            || opts.checkpoint_out.is_some()
+            || opts.report_every != 0
+        {
+            return Err(CliError("--survey requires --headless and runs both models itself; it does not mix with GPU, checkpoints, Census or --every".into()));
+        }
+        plan.validate()
+            .map_err(|error| CliError(error.to_string()))?;
+    } else if opts.survey_workers.is_some() {
+        return Err(CliError("--workers requires --survey".into()));
     }
 
     if opts.atlas_out.is_some() && (!desktop || diagnose || opts.tidal.is_some()) {

@@ -113,7 +113,7 @@ jobs:
           & .\target\release\primordia.exe --headless --seed 7 --size 48x32 --ticks 10 --census --json
           if ($LASTEXITCODE -ne 0) { throw "Headless smoke failed: $LASTEXITCODE" }
           New-Item -ItemType Directory -Path portable | Out-Null
-          Copy-Item target/release/primordia.exe,docs/research/DARKFIELD.md,docs/research/GLASS-ARCHIVE.md,docs/research/TIDAL-LENS.md,docs/research/SPECIMEN-ATLAS.md portable/
+          Copy-Item target/release/primordia.exe,docs/research/DARKFIELD.md,docs/research/GLASS-ARCHIVE.md,docs/research/TIDAL-LENS.md,docs/research/SPECIMEN-ATLAS.md,docs/research/MANYFOLD.md portable/
           foreach ($name in @('README.md', 'LICENSE.md')) {
             cmd.exe /d /c "git cat-file blob HEAD:$name > portable\$name"
             if ($LASTEXITCODE -ne 0) { throw "Could not unpack canonical $name" }

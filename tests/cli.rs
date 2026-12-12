@@ -266,3 +266,53 @@ fn tidal_cli_runs_the_matched_control_and_rejects_mixed_modes() {
         assert_eq!(primordia(args).status.code(), Some(2), "{args:?}");
     }
 }
+
+#[test]
+fn manyfold_cli_emits_ordered_pairs_on_an_explicit_budget() {
+    let out = primordia(&[
+        "--headless",
+        "--survey",
+        "3",
+        "--workers",
+        "2",
+        "--seed",
+        "42",
+        "--size",
+        "24x12",
+        "--ticks",
+        "8",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["schema"], "primordia-manyfold-v1");
+    assert_eq!(r["effective_workers"], 2);
+    assert_eq!(r["total_cell_steps"], 3 * 2 * 24 * 12 * 8);
+    assert_eq!(r["results"][0]["seed"], 42);
+    assert_eq!(r["results"][2]["seed"], 44);
+    assert_eq!(
+        r["results"][0]["tidal"]["mass_initial"],
+        r["results"][0]["control"]["mass_initial"]
+    );
+    for args in [
+        &["--headless", "--workers", "2"][..],
+        &["--survey", "3"],
+        &["--headless", "--survey", "3", "--tidal"],
+        &["--headless", "--survey", "3", "--ticks", "0"],
+        &[
+            "--headless",
+            "--survey",
+            "24",
+            "--size",
+            "512x288",
+            "--ticks",
+            "50000",
+        ],
+    ] {
+        assert_eq!(primordia(args).status.code(), Some(2), "{args:?}");
+    }
+}
