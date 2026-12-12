@@ -76,6 +76,15 @@ fn main() -> Result<()> {
             });
             return Ok(());
         }
+        Command::Desktop(opts) => {
+            #[cfg(feature = "desktop")]
+            return primordia::desktop::run(&opts);
+            #[cfg(not(feature = "desktop"))]
+            {
+                let _ = opts;
+                anyhow::bail!("Darkfield needs a build with --features desktop");
+            }
+        }
         Command::GpuDiagnose(opts) => {
             let ok = primordia::diagnose::run(&opts);
             std::process::exit(if ok { 0 } else { 1 });

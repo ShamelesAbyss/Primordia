@@ -11,6 +11,8 @@ pub enum Command {
     Interactive(Options),
     /// Run without a terminal UI and print a report.
     Headless(Options),
+    /// Launch the optional native WGPU observatory.
+    Desktop(Options),
     /// Probe the GPU, run a CPU-vs-GPU correctness and speed check, exit.
     GpuDiagnose(Options),
     Help,
@@ -31,6 +33,8 @@ pub struct Options {
     pub report_every: u64,
     /// Sample the population when emitting headless reports.
     pub census: bool,
+    /// Desktop: exit after presenting the indicated number of frames.
+    pub desktop_frames: Option<u64>,
     /// Headless: simulate on the GPU backend (`--features gpu` builds).
     pub gpu: bool,
     /// GPU detail factor (1 = same grid as the CPU, 2-3 = finer grid).
@@ -47,6 +51,7 @@ impl Default for Options {
             json: false,
             report_every: 0,
             census: false,
+            desktop_frames: None,
             gpu: false,
             detail: 1,
         }
@@ -73,6 +78,8 @@ USAGE:
 OPTIONS:
     -s, --seed <SEED>      Universe seed (decimal or 0x-prefixed hex). Same seed, same universe.
         --headless         Simulate without the terminal UI and print a report
+        --desktop          Open the native Darkfield observatory (desktop build)
+        --frames <N>       Desktop smoke test: exit after N presented frames
     -t, --ticks <N>        Ticks to simulate in headless mode [default: 600]
         --size <WxH>       Field size for headless mode [default: 132x72]
         --json             Headless report as JSON
@@ -116,6 +123,7 @@ fn parse_size(value: Option<String>) -> Result<(usize, usize), CliError> {
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliError> {
     let mut opts = Options::default();
     let mut headless = false;
+    let mut desktop = false;
     let mut diagnose = false;
     let mut args = args.into_iter();
 
@@ -130,6 +138,14 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--headless" => headless = true,
+            "--desktop" => desktop = true,
+            "--frames" => {
+                let frames = parse_u64(&flag, value())?;
+                if !(1..=600).contains(&frames) {
+                    return Err(CliError("--frames must be between 1 and 600".into()));
+                }
+                opts.desktop_frames = Some(frames);
+            }
             "--json" => opts.json = true,
             "--census" => opts.census = true,
             "--gpu" => opts.gpu = true,
@@ -153,6 +169,24 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
         }
     }
 
+    if desktop {
+        if headless || diagnose || opts.gpu || opts.detail != 1 {
+            return Err(CliError(
+                "--desktop is a separate mode with CPU simulation and WGPU rendering".into(),
+            ));
+        }
+        if opts.width.saturating_mul(opts.height) > 512 * 288
+            || opts.width > 2048
+            || opts.height > 2048
+        {
+            return Err(CliError(
+                "--desktop supports up to 147456 cells and 2048 cells per axis".into(),
+            ));
+        }
+    } else if opts.desktop_frames.is_some() {
+        return Err(CliError("--frames requires --desktop".into()));
+    }
+
     if opts.census {
         if !headless || diagnose {
             return Err(CliError(
@@ -168,6 +202,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
 
     Ok(if diagnose {
         Command::GpuDiagnose(opts)
+    } else if desktop {
+        Command::Desktop(opts)
     } else if headless {
         Command::Headless(opts)
     } else {
@@ -223,5 +259,21 @@ mod tests {
     fn help_and_version() {
         assert_eq!(p(&["-h"]).unwrap(), Command::Help);
         assert_eq!(p(&["--version"]).unwrap(), Command::Version);
+    }
+
+    #[test]
+    fn desktop_mode_checks_frame_and_field_limits() {
+        assert!(matches!(
+            p(&["--desktop", "--seed", "7", "--frames", "8"]).unwrap(),
+            Command::Desktop(Options {
+                seed: Some(7),
+                desktop_frames: Some(8),
+                ..
+            })
+        ));
+        assert!(p(&["--frames", "8"]).is_err());
+        assert!(p(&["--desktop", "--frames", "0"]).is_err());
+        assert!(p(&["--desktop", "--headless"]).is_err());
+        assert!(p(&["--desktop", "--size", "512x289"]).is_err());
     }
 }

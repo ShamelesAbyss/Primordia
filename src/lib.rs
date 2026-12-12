@@ -8,6 +8,8 @@ pub mod census;
 pub mod chronicle;
 pub mod classic_lenia;
 pub mod cli;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 pub mod detail;
 pub mod diagnose;
 pub mod genome;

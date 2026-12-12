@@ -1,0 +1,332 @@
+use super::Camera;
+use crate::{ui::palette::Palette, World};
+use anyhow::{anyhow, Context, Result};
+use bytemuck::{Pod, Zeroable};
+use std::sync::{Arc, Mutex};
+use wgpu::util::DeviceExt;
+use winit::{dpi::PhysicalSize, window::Window};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct View {
+    center: [f32; 2],
+    coverage: [f32; 2],
+    texel: [f32; 2],
+    smooth: u32,
+    pad: u32,
+}
+
+pub(super) struct Display {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    drawable: bool,
+    texture: wgpu::Texture,
+    view: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    pipeline: wgpu::RenderPipeline,
+    bytes: Vec<u8>,
+    grid: (usize, usize),
+    fault: Arc<Mutex<Option<String>>>,
+}
+
+impl Display {
+    pub(super) fn new(window: Arc<Window>, w: usize, h: usize) -> Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+            ..Default::default()
+        });
+        let size = window.inner_size();
+        let surface = instance
+            .create_surface(window)
+            .context("create native surface")?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter:
+                std::env::var("PRIMORDIA_GPU_FALLBACK_ADAPTER").is_ok_and(|value| value == "1"),
+        }))
+        .ok_or_else(|| anyhow!("no WGPU adapter supports the native window"))?;
+        let info = adapter.get_info();
+        let caps = surface.get_capabilities(&adapter);
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or_else(|| anyhow!("no native surface configuration"))?;
+        config.format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .unwrap_or(config.format);
+        config.present_mode = wgpu::PresentMode::Fifo;
+        let mut limits = wgpu::Limits::downlevel_defaults();
+        limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("Darkfield presentation"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        ))
+        .context("create WGPU presentation device")?;
+        let fault = Arc::new(Mutex::new(None));
+        let errors = Arc::clone(&fault);
+        device.on_uncaptured_error(Box::new(move |error| {
+            if let Ok(mut message) = errors.lock() {
+                message.get_or_insert_with(|| error.to_string());
+            }
+        }));
+        let lost = Arc::clone(&fault);
+        device.set_device_lost_callback(move |reason, detail| {
+            if let Ok(mut message) = lost.lock() {
+                message.get_or_insert_with(|| format!("render device lost: {reason:?}: {detail}"));
+            }
+        });
+        let tex_size = wgpu::Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Darkfield cell colors"),
+            size: tex_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let image = texture.create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Darkfield display interpolation"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let view = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Darkfield view transform"),
+            contents: bytemuck::bytes_of(&View::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("darkfield.wgsl"));
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Darkfield optical shader"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Darkfield field bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&image),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: view.as_entire_binding(),
+                },
+            ],
+        });
+        if let Some(error) = fault.lock().ok().and_then(|guard| guard.clone()) {
+            return Err(anyhow!("Darkfield render setup: {error}"));
+        }
+        eprintln!(
+            "Darkfield renderer: {} ({:?}, {:?}); simulation: CPU",
+            info.name, info.backend, info.device_type
+        );
+        let mut display = Self {
+            surface,
+            device,
+            queue,
+            config,
+            drawable: false,
+            texture,
+            view,
+            bind,
+            pipeline,
+            bytes: vec![0; w * h * 4],
+            grid: (w, h),
+            fault,
+        };
+        display.resize(size);
+        Ok(display)
+    }
+
+    pub(super) fn resize(&mut self, size: PhysicalSize<u32>) {
+        let max = self.device.limits().max_texture_dimension_2d;
+        self.drawable =
+            size.width > 0 && size.height > 0 && size.width <= max && size.height <= max;
+        if !self.drawable {
+            return;
+        }
+        self.config.width = size.width;
+        self.config.height = size.height;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        world: &World,
+        palette: &Palette,
+        specimen: Option<(usize, usize)>,
+    ) {
+        encode_field(world, palette, specimen, &mut self.bytes);
+        self.queue.write_texture(
+            self.texture.as_image_copy(),
+            &self.bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.configured_grid().0 * 4),
+                rows_per_image: Some(self.configured_grid().1),
+            },
+            self.texture.size(),
+        );
+    }
+
+    fn configured_grid(&self) -> (u32, u32) {
+        (self.grid.0 as u32, self.grid.1 as u32)
+    }
+
+    pub(super) fn draw(&mut self, window: &Window, camera: &Camera) -> Result<bool> {
+        if let Some(error) = self.fault.lock().ok().and_then(|guard| guard.clone()) {
+            return Err(anyhow!("Darkfield render fault: {error}"));
+        }
+        if !self.drawable {
+            return Ok(false);
+        }
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.resize(window.inner_size());
+                return Ok(false);
+            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(false),
+            Err(error) => return Err(anyhow!("acquire Darkfield surface: {error}")),
+        };
+        let view_data = View {
+            center: camera.center,
+            coverage: camera.coverage(
+                PhysicalSize::new(self.config.width, self.config.height),
+                self.grid,
+            ),
+            texel: [1.0 / self.grid.0 as f32, 1.0 / self.grid.1 as f32],
+            smooth: u32::from(camera.smooth),
+            pad: 0,
+        };
+        self.queue
+            .write_buffer(&self.view, 0, bytemuck::bytes_of(&view_data));
+        let view = frame.texture.create_view(&Default::default());
+        let mut commands = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Darkfield image"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([commands.finish()]);
+        window.pre_present_notify();
+        frame.present();
+        Ok(true)
+    }
+}
+
+fn encode_field(
+    world: &World,
+    palette: &Palette,
+    selected: Option<(usize, usize)>,
+    out: &mut [u8],
+) {
+    let selected = selected.map(|(x, y)| y * world.w + x);
+    for (i, (site, rgba)) in world
+        .cells
+        .chunks_exact(world.channels)
+        .zip(out.chunks_exact_mut(4))
+        .enumerate()
+    {
+        let mut emission = [0.0_f32; 3];
+        let (mut luminous, mut strongest, mut absorber) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for (&v, color) in site.iter().zip(&palette.colors) {
+            let density = v.clamp(0.0, 1.0);
+            if let Some(color) = color {
+                let power = density * density;
+                emission[0] += power * f32::from(color.0);
+                emission[1] += power * f32::from(color.1);
+                emission[2] += power * f32::from(color.2);
+                luminous += power;
+                strongest = strongest.max(density);
+            } else {
+                absorber = absorber.max(density);
+            }
+        }
+        let gain = strongest.sqrt() * (1.0 - 0.85 * absorber) / luminous.max(0.000_001);
+        for (slot, value) in rgba.iter_mut().zip(emission) {
+            *slot = (value * gain).round() as u8;
+        }
+        if selected == Some(i) {
+            rgba[..3].copy_from_slice(&[245, 220, 255]);
+        }
+        rgba[3] = (strongest * 255.0).round() as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::palette::Scheme;
+    #[test]
+    fn optical_upload_has_one_texel_per_cell_and_does_not_change_world() {
+        let mut world = World::from_seed(1, 24, 12, None);
+        world.cells.fill(0.0);
+        world.cells[0] = 0.8;
+        let original = world.cells.clone();
+        let palette = Palette::build(Scheme::Abyss, world.seed, world.channels);
+        let mut texels = vec![0; world.w * world.h * 4];
+        encode_field(&world, &palette, Some((2, 0)), &mut texels);
+        assert_eq!(world.cells, original);
+        assert_eq!(texels[3], 204);
+        assert_eq!(&texels[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&texels[8..12], &[245, 220, 255, 0]);
+    }
+}
