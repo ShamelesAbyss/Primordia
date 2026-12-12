@@ -52,8 +52,12 @@ jobs:
       - name: cargo clippy (gpu)
         run: cargo clippy --all-targets --features gpu -- -D warnings
       - name: GPU parity tests (Mesa lavapipe software Vulkan)
+        env:
+          WGPU_BACKEND: vulkan
+          PRIMORDIA_GPU_FALLBACK_ADAPTER: 1
+          PRIMORDIA_REQUIRE_GPU: 1
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1
-          cargo test --release --features gpu --test gpu_parity -- --nocapture
+          cargo test --release --locked --features gpu --test gpu_parity -- --nocapture --test-threads=1
           cargo run --release --features gpu -- --gpu-diagnose --size 48x32 --ticks 60

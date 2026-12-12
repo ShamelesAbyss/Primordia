@@ -37,6 +37,7 @@ pub struct Options {
     pub census: bool,
     /// Desktop: exit after presenting the indicated number of frames.
     pub desktop_frames: Option<u64>,
+    pub resident: bool,
     pub checkpoint_in: Option<PathBuf>,
     pub checkpoint_out: Option<PathBuf>,
     pub tidal: Option<Transport>,
@@ -60,6 +61,7 @@ impl Default for Options {
             report_every: 0,
             census: false,
             desktop_frames: None,
+            resident: false,
             checkpoint_in: None,
             checkpoint_out: None,
             tidal: None,
@@ -106,6 +108,7 @@ OPTIONS:
     -s, --seed <SEED>      Universe seed (decimal or 0x-prefixed hex). Same seed, same universe.
         --headless         Simulate without the terminal UI and print a report
         --desktop          Open the native Darkfield observatory (desktop build)
+        --resident         Darkfield: opt in to direct GPU simulation and projection
         --frames <N>       Desktop smoke test: exit after N presented frames
         --tidal            Experimental closed conservative transport (headless or desktop)
         --tidal-control    Matched diffusion-only control (same initial field)
@@ -174,6 +177,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             "-V" | "--version" => return Ok(Command::Version),
             "--headless" => headless = true,
             "--desktop" => desktop = true,
+            "--resident" => opts.resident = true,
             "--tidal" | "--tidal-control" => {
                 if opts.tidal.is_some() {
                     return Err(CliError("choose either --tidal or --tidal-control".into()));
@@ -255,6 +259,20 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
         return Err(CliError("--workers requires --survey".into()));
     }
 
+    if opts.resident
+        && (!desktop
+            || headless
+            || diagnose
+            || opts.gpu
+            || opts.tidal.is_some()
+            || opts.census
+            || opts.checkpoint_in.is_some()
+            || opts.checkpoint_out.is_some()
+            || opts.atlas_out.is_some())
+    {
+        return Err(CliError("--resident requires --desktop with a fresh Lenia world; Atlas and CPU checkpoints are not available in this mode".into()));
+    }
+
     if opts.atlas_out.is_some() && (!desktop || diagnose || opts.tidal.is_some()) {
         return Err(CliError(
             "--atlas-out requires the default Lenia model in --desktop".into(),
@@ -306,7 +324,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
     if desktop {
         if headless || diagnose || opts.gpu || opts.detail != 1 {
             return Err(CliError(
-                "--desktop is a separate mode with CPU simulation and WGPU rendering".into(),
+                "--desktop is separate from headless GPU diagnostics and detail modes".into(),
             ));
         }
         if opts.width.saturating_mul(opts.height) > 512 * 288
@@ -410,6 +428,29 @@ mod tests {
         assert!(p(&["--desktop", "--headless"]).is_err());
         assert!(p(&["--desktop", "--size", "512x289"]).is_err());
     }
+    #[test]
+    fn gpu_resident_mode_cannot_publish_stale_cpu_inspection() {
+        assert!(matches!(
+            p(&["--desktop", "--resident", "--seed", "17"]).unwrap(),
+            Command::Desktop(Options { resident: true, .. })
+        ));
+        assert!(p(&["--resident"]).is_err());
+        for flags in [
+            &["--headless"][..],
+            &["--tidal"],
+            &["--atlas-out", "atlas.json"],
+            &["--checkpoint-in", "world.json"],
+            &["--checkpoint-out", "world.json"],
+        ] {
+            let mut args = vec!["--desktop", "--resident"];
+            args.extend_from_slice(flags);
+            assert!(
+                p(&args).is_err(),
+                "unexpected resident compatibility: {flags:?}"
+            );
+        }
+    }
+
     #[test]
     fn atlas_export_is_explicit_and_lenia_only() {
         assert!(matches!(

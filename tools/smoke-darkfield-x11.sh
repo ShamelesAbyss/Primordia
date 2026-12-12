@@ -27,6 +27,16 @@ timeout 45s "$bin" --desktop --tidal --seed 7 --size 132x72 --frames 12 > "$out/
 }
 grep -Eq 'frames=12 ticks=[1-9][0-9]* seed=0x7 field=132x72 model=tidal-lens' "$out/tidal-presentation.txt"
 
+timeout 45s "$bin" --desktop --resident --seed 7 --size 132x72 --frames 12 > "$out/marrowlight-presentation.txt" 2>&1 || {
+    status=$?
+    cat "$out/marrowlight-presentation.txt" >&2
+    exit "$status"
+}
+cat "$out/marrowlight-presentation.txt"
+grep -Eq 'frames=12 ticks=[1-9][0-9]* seed=0x7 field=132x72 model=marrowlight' "$out/marrowlight-presentation.txt"
+grep -qx 'Marrowlight field transfers: uploads=1 readbacks=0' "$out/marrowlight-presentation.txt"
+
+
 "$bin" --desktop --seed 7 --size 132x72 --atlas-out "$out/atlas-report.json" > "$out/interactive.txt" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
@@ -104,3 +114,36 @@ if kill -0 "$pid" 2>/dev/null; then echo "Darkfield did not exit on Escape" >&2;
 wait "$pid"
 cat "$out/presentation.txt"
 printf 'Darkfield X11 presentation and interaction verified; screenshot colors: %s\n' "$colors"
+
+"$bin" --desktop --resident --seed 7 --size 132x72 > "$out/marrowlight-interactive.txt" 2>&1 &
+pid=$!
+window=
+for _ in {1..75}; do
+    kill -0 "$pid"
+    window="$(xdotool search --onlyvisible --name 'Primordia \| Darkfield' | head -1 || true)"
+    if [[ -n "$window" ]] && xdotool getwindowname "$window" | grep -Eq 'GPU-resident'; then break; fi
+    sleep .2
+done
+test -n "$window"
+test_title 'GPU-resident · field ↑1 ↓0'
+xdotool windowfocus --sync "$window"
+[[ "$(xdotool getwindowfocus)" == "$window" ]]
+sleep .15
+press space
+initial=$(test_title 'PAUSED')
+tick=$(sed -E 's/.*\/ tick ([0-9]+).*/\1/' <<<"$initial")
+press n
+test_title "PAUSED.*tick $((tick + 1)) ·.*field ↑1 ↓0"
+xdotool mousemove --window "$window" 520 340 click 1
+test_title 'coordinates only'
+import -window "$window" "$out/marrowlight.png"
+colors=$(identify -format '%k' "$out/marrowlight.png")
+test "$colors" -gt 40
+press Escape
+for _ in {1..20}; do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep .15
+done
+if kill -0 "$pid" 2>/dev/null; then echo "Marrowlight did not exit on Escape" >&2; exit 1; fi
+wait "$pid"
+printf 'Marrowlight X11 resident simulation verified; screenshot colors: %s\n' "$colors"

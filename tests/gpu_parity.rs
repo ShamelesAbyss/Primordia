@@ -15,6 +15,10 @@ fn sim() -> Option<GpuSim> {
     match GpuSim::new() {
         Ok(s) => Some(s),
         Err(e) => {
+            assert!(
+                std::env::var("PRIMORDIA_REQUIRE_GPU").as_deref() != Ok("1"),
+                "GPU verification requires an actual adapter: {e}"
+            );
             eprintln!("skipping: {e}");
             None
         }
@@ -86,4 +90,47 @@ fn reseed_boundary_matches_cpu() {
     gpu.advance(&mut g, 8).unwrap();
     assert_eq!(cpu.tick, g.tick);
     assert!(max_abs_diff(&cpu.cells, &g.cells) < 1e-4);
+}
+
+#[test]
+fn resident_batches_avoid_field_transfers_until_observed() {
+    let Some(gpu) = sim() else { return };
+    let mut cpu = World::from_seed(47, 39, 25, None);
+    let mut resident = gpu
+        .into_resident(World::from_seed(47, 39, 25, None))
+        .unwrap();
+    assert_eq!(resident.field_transfers(), (1, 0));
+    assert!(resident.advance(primordia::gpu::MAX_BATCH + 1).is_err());
+    for steps in [1, 4, 3, 2, 7] {
+        resident.advance(steps).unwrap();
+        for _ in 0..steps {
+            cpu.step();
+        }
+    }
+    assert_eq!(resident.tick(), cpu.tick);
+    assert_eq!(resident.field_transfers(), (1, 0));
+    let cells = resident.snapshot_cells().unwrap();
+    assert!(cells.iter().all(|v| v.is_finite()));
+    assert!(max_abs_diff(&cpu.cells, cells) < 1e-4);
+    assert_eq!(resident.field_transfers(), (1, 1));
+    resident.snapshot_cells().unwrap();
+    assert_eq!(resident.field_transfers(), (1, 1));
+}
+
+#[test]
+fn resident_reseed_is_synchronized_without_resetting_gpu_progress() {
+    let Some(gpu) = sim() else { return };
+    let mut cpu = World::from_seed(11, 32, 20, None);
+    let mut world = World::from_seed(11, 32, 20, None);
+    cpu.tick = 2395;
+    world.tick = 2395;
+    let mut resident = gpu.into_resident(world).unwrap();
+    resident.advance(8).unwrap();
+    for _ in 0..8 {
+        cpu.step();
+    }
+    assert_eq!(resident.tick(), 2403);
+    assert_eq!(resident.field_transfers(), (2, 1));
+    assert!(max_abs_diff(&cpu.cells, resident.snapshot_cells().unwrap()) < 1e-4);
+    assert_eq!(resident.field_transfers(), (2, 2));
 }

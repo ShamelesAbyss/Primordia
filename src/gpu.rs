@@ -180,6 +180,7 @@ mod imp {
         pipelines: HashMap<u32, wgpu::ComputePipeline>,
         params_buf: wgpu::Buffer,
         params_stride: u64,
+        params_block: Vec<u8>,
         field: Option<Field>,
         /// Exact copy of what the GPU current-state buffer holds.
         mirror: Vec<f32>,
@@ -225,7 +226,11 @@ mod imp {
                 ..Default::default()
             });
             let adapter = request_adapter(&instance).ok_or("no GPU adapter found")?;
-            let info = adapter.get_info();
+            let limits = Self::device_limits(&adapter);
+            Self::from_adapter(&adapter, limits)
+        }
+
+        pub(crate) fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
             let alimits = adapter.limits();
 
             // Conservative baseline, raised only where the simulation needs it
@@ -238,6 +243,13 @@ mod imp {
             limits.max_compute_workgroup_size_x = 16;
             limits.max_compute_workgroup_size_y = 16;
 
+            limits
+        }
+
+        pub(crate) fn from_adapter(
+            adapter: &wgpu::Adapter,
+            limits: wgpu::Limits,
+        ) -> Result<Self, String> {
             let (device, queue) = pollster::block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("Primordia device"),
@@ -248,7 +260,15 @@ mod imp {
                 None,
             ))
             .map_err(|e| format!("request_device failed: {e}"))?;
+            Self::from_device(adapter.get_info(), device, queue)
+        }
 
+        fn from_device(
+            info: wgpu::AdapterInfo,
+            device: wgpu::Device,
+            queue: wgpu::Queue,
+        ) -> Result<Self, String> {
+            let limits = device.limits();
             let sink = Arc::new(Mutex::new(ErrorSink::default()));
             {
                 let sink = sink.clone();
@@ -319,6 +339,7 @@ mod imp {
                 pipelines: HashMap::new(),
                 params_buf,
                 params_stride,
+                params_block: vec![0; (params_stride * u64::from(MAX_BATCH)) as usize],
                 field: None,
                 mirror: Vec::new(),
                 rules_cache: Vec::new(),
@@ -330,6 +351,11 @@ mod imp {
                 readbacks: 0,
                 submits: 0,
             })
+        }
+
+        #[cfg(feature = "desktop")]
+        pub(crate) fn presentation_device(&self) -> (wgpu::Device, wgpu::Queue) {
+            (self.device.clone(), self.queue.clone())
         }
 
         /// Largest kernel reach the shader tile can hold on this device.
@@ -582,20 +608,26 @@ mod imp {
             Ok(halo)
         }
 
-        /// Run `steps` ticks on the GPU and read the result back once.
-        fn run_batch(&mut self, world: &mut World, steps: u32, halo: u32) -> Result<(), String> {
+        fn encode_steps(
+            &mut self,
+            enc: &mut wgpu::CommandEncoder,
+            seed: u64,
+            tick: u64,
+            steps: u32,
+            halo: u32,
+        ) {
             let steps = steps.clamp(1, MAX_BATCH);
             let f = self.field.as_mut().expect("field allocated");
-            let mut block = vec![0u8; (self.params_stride * steps as u64) as usize];
+            let block = &mut self.params_block[..(self.params_stride * u64::from(steps)) as usize];
             for i in 0..steps as u64 {
-                let tick = world.tick + i;
+                let tick = tick + i;
                 let p = Params {
                     width: f.w,
                     height: f.h,
                     channels: f.channels,
                     rule_count: self.rules_cache.len() as u32,
-                    seed_lo: world.seed as u32,
-                    seed_hi: (world.seed >> 32) as u32,
+                    seed_lo: seed as u32,
+                    seed_hi: (seed >> 32) as u32,
                     tick_lo: tick as u32,
                     tick_hi: (tick >> 32) as u32,
                     diffusion: self.diffusion,
@@ -605,29 +637,35 @@ mod imp {
                 block[at..at + std::mem::size_of::<Params>()]
                     .copy_from_slice(bytemuck::bytes_of(&p));
             }
-            self.queue.write_buffer(&self.params_buf, 0, &block);
-
-            let pipeline = &self.pipelines[&halo];
-            let mut enc = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Primordia batch"),
-                });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Primordia steps"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                let gx = f.w.div_ceil(TILE);
-                let gy = f.h.div_ceil(TILE);
-                for i in 0..steps {
-                    let off = (i as u64 * self.params_stride) as u32;
-                    pass.set_bind_group(0, &f.bind_groups[f.cur], &[off]);
-                    pass.dispatch_workgroups(gx, gy, 1);
-                    f.cur = 1 - f.cur;
-                }
+            self.queue.write_buffer(&self.params_buf, 0, block);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Primordia steps"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines[&halo]);
+            let gx = f.w.div_ceil(TILE);
+            let gy = f.h.div_ceil(TILE);
+            for i in 0..steps {
+                let off = (i as u64 * self.params_stride) as u32;
+                pass.set_bind_group(0, &f.bind_groups[f.cur], &[off]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                f.cur = 1 - f.cur;
             }
+        }
+
+        fn encoder(&self, label: &'static str) -> wgpu::CommandEncoder {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+        }
+
+        /// Either append a readback to an existing batch, or sample the already
+        /// submitted resident field without running any simulation ticks.
+        fn read_field(
+            &mut self,
+            mut enc: wgpu::CommandEncoder,
+            world: &mut World,
+        ) -> Result<(), String> {
+            let f = self.field.as_ref().expect("field allocated");
             let bytes = (f.cell_len * 4) as u64;
             enc.copy_buffer_to_buffer(&f.state[f.cur], 0, &f.readback, 0, bytes);
             let idx = self.queue.submit(Some(enc.finish()));
@@ -658,6 +696,44 @@ mod imp {
             f.readback.unmap();
             self.readbacks += 1;
             self.check_health()
+        }
+
+        fn run_batch(&mut self, world: &mut World, steps: u32, halo: u32) -> Result<(), String> {
+            let mut commands = self.encoder("Primordia synchronized batch");
+            self.encode_steps(&mut commands, world.seed, world.tick, steps, halo);
+            self.read_field(commands, world)
+        }
+
+        /// Move a seeded world into exclusive GPU ownership. No live CPU world
+        /// can accidentally overwrite the ping-pong buffers after this call.
+        pub fn into_resident(mut self, world: World) -> Result<ResidentSim, String> {
+            if world.w < 9
+                || world.h < 7
+                || world.channels == 0
+                || world
+                    .w
+                    .checked_mul(world.h)
+                    .and_then(|n| n.checked_mul(world.channels))
+                    != Some(world.cells.len())
+                || world.tick == u64::MAX
+            {
+                return Err("invalid world for a resident GPU session".into());
+            }
+            // Never inherit the detailed simulation's rescaled diffusion.
+            self.diffusion = BASE_DIFFUSION;
+            self.release_field();
+            self.uploads = 0;
+            self.readbacks = 0;
+            self.submits = 0;
+            let halo = self.sync_in(&world)?;
+            Ok(ResidentSim {
+                sim: self,
+                world,
+                halo,
+                fresh: true,
+                failed: false,
+                pending: 0,
+            })
         }
 
         /// Advance `world` by `steps` ticks on the GPU with the same semantics
@@ -746,6 +822,134 @@ mod imp {
             self.field.as_ref().map_or(0, |f| {
                 (f.cell_len * 12 + f.rule_cap * 32 + f.tap_cap * 16) as u64
             })
+        }
+    }
+
+    /// Bounded, fixed-shape GPU session. The CPU copy is private and may
+    /// be stale between snapshots; it cannot be used for CPU checkpoints,
+    /// naturalist analysis, or motion telemetry.
+    pub struct ResidentSim {
+        sim: GpuSim,
+        world: World,
+        halo: u32,
+        fresh: bool,
+        failed: bool,
+        pending: u8,
+    }
+
+    impl ResidentSim {
+        pub fn tick(&self) -> u64 {
+            self.world.tick
+        }
+
+        #[cfg(feature = "desktop")]
+        pub(crate) fn channel_count(&self) -> usize {
+            self.world.channels
+        }
+
+        #[cfg(feature = "desktop")]
+        pub(crate) fn dimensions(&self) -> (usize, usize) {
+            (self.world.w, self.world.h)
+        }
+
+        #[cfg(feature = "desktop")]
+        pub(crate) fn seed(&self) -> u64 {
+            self.world.seed
+        }
+
+        #[cfg(feature = "desktop")]
+        pub(crate) fn presentation_state(&self) -> Result<(&[wgpu::Buffer; 2], usize), String> {
+            self.sim.check_health()?;
+            if self.failed {
+                return Err("resident GPU session is no longer usable".into());
+            }
+            let field = self.sim.field.as_ref().ok_or("resident field is missing")?;
+            Ok((&field.state, field.cur))
+        }
+
+        #[cfg(feature = "desktop")]
+        pub(crate) fn finish_presentation(&self) -> Result<(), String> {
+            self.sim.device.poll(wgpu::Maintain::Wait);
+            self.sim.check_health()
+        }
+
+        /// (Full-field CPU→GPU uploads, full-field GPU→CPU readbacks).
+        pub fn field_transfers(&self) -> (u64, u64) {
+            (self.sim.uploads, self.sim.readbacks)
+        }
+
+        /// Schedule up to MAX_BATCH ticks. Read back only at the normal
+        /// reseed boundary; keep the exact RNG schedule from the seeded world.
+        pub fn advance(&mut self, steps: u32) -> Result<(), String> {
+            if self.failed {
+                return Err("resident GPU session failed; restart from the original seed".into());
+            }
+            if steps > MAX_BATCH || self.world.tick.checked_add(u64::from(steps)).is_none() {
+                return Err(format!(
+                    "resident advance requires at most {MAX_BATCH} ticks without overflow"
+                ));
+            }
+            let result = self.advance_inner(steps);
+            self.failed = result.is_err();
+            result
+        }
+
+        fn advance_inner(&mut self, mut steps: u32) -> Result<(), String> {
+            self.sim.check_health()?;
+            while steps != 0 {
+                let to_boundary = 2400 - (self.world.tick % 2400) as u32;
+                let n = steps.min(to_boundary);
+                let mut enc = self.sim.encoder("Primordia resident batch");
+                self.sim
+                    .encode_steps(&mut enc, self.world.seed, self.world.tick, n, self.halo);
+                self.fresh = false;
+                if n == to_boundary {
+                    self.sim.read_field(enc, &mut self.world)?;
+                    if !self.world.field_is_zero() {
+                        self.world.seed_life();
+                        self.sim.sync_in(&self.world)?;
+                    }
+                    self.fresh = true;
+                    self.pending = 0;
+                } else {
+                    let submission = self.sim.queue.submit(Some(enc.finish()));
+                    self.sim.submits += 1;
+                    // Keep the device's staging/submission backlog bounded;
+                    // this polls completion without transferring the field.
+                    self.pending += 1;
+                    if self.pending == 4 {
+                        self.sim
+                            .device
+                            .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+                        self.pending = 0;
+                    } else {
+                        self.sim.device.poll(wgpu::Maintain::Poll);
+                    }
+                    self.sim.check_health()?;
+                }
+                self.world.tick += u64::from(n);
+                steps -= n;
+            }
+            Ok(())
+        }
+
+        /// Synchronously read the current field, if needed. Repeated snapshots
+        /// of the same tick avoid duplicate transfers. This is not a checkpoint.
+        pub fn snapshot_cells(&mut self) -> Result<&[f32], String> {
+            if self.failed {
+                return Err("resident GPU session failed; snapshot is not available".into());
+            }
+            self.sim.check_health()?;
+            if !self.fresh {
+                let enc = self.sim.encoder("Primordia resident snapshot");
+                if let Err(error) = self.sim.read_field(enc, &mut self.world) {
+                    self.failed = true;
+                    return Err(error);
+                }
+                self.fresh = true;
+                self.pending = 0;
+            }
+            Ok(&self.world.cells)
         }
     }
 

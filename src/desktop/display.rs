@@ -1,5 +1,9 @@
 use super::Camera;
-use crate::{ui::palette::Palette, World};
+use crate::{
+    gpu::{GpuSim, ResidentSim},
+    ui::palette::Palette,
+    World,
+};
 use anyhow::{anyhow, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use std::sync::{Arc, Mutex};
@@ -16,6 +20,24 @@ struct View {
     pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Optical {
+    width: u32,
+    height: u32,
+    channels: u32,
+    selected: u32,
+    colors: [[f32; 4]; 16],
+}
+
+struct Projector {
+    uniforms: wgpu::Buffer,
+    pipeline: wgpu::ComputePipeline,
+    groups: [wgpu::BindGroup; 2],
+}
+
+type Projection<'a> = (&'a ResidentSim, &'a Palette, Option<(usize, usize)>);
+
 pub(super) struct Display {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -29,10 +51,16 @@ pub(super) struct Display {
     bytes: Vec<u8>,
     grid: (usize, usize),
     fault: Arc<Mutex<Option<String>>>,
+    projector: Option<Projector>,
 }
 
 impl Display {
-    pub(super) fn new(window: Arc<Window>, w: usize, h: usize) -> Result<Self> {
+    pub(super) fn new(
+        window: Arc<Window>,
+        w: usize,
+        h: usize,
+        resident_world: Option<World>,
+    ) -> Result<(Self, Option<ResidentSim>)> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
             ..Default::default()
@@ -42,7 +70,11 @@ impl Display {
             .create_surface(window)
             .context("create native surface")?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: if resident_world.is_some() {
+                wgpu::PowerPreference::HighPerformance
+            } else {
+                wgpu::PowerPreference::LowPower
+            },
             compatible_surface: Some(&surface),
             force_fallback_adapter:
                 std::env::var("PRIMORDIA_GPU_FALLBACK_ADAPTER").is_ok_and(|value| value == "1"),
@@ -60,47 +92,80 @@ impl Display {
             .find(wgpu::TextureFormat::is_srgb)
             .unwrap_or(config.format);
         config.present_mode = wgpu::PresentMode::Fifo;
-        let mut limits = wgpu::Limits::downlevel_defaults();
-        limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("Darkfield presentation"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .context("create WGPU presentation device")?;
+        let (device, queue, resident) = if let Some(world) = resident_world {
+            let mut limits = GpuSim::device_limits(&adapter);
+            limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
+            let sim = GpuSim::from_adapter(&adapter, limits).map_err(|e| anyhow!("{e}"))?;
+            let (device, queue) = sim.presentation_device();
+            let resident = sim.into_resident(world).map_err(|e| anyhow!("{e}"))?;
+            (device, queue, Some(resident))
+        } else {
+            let mut limits = wgpu::Limits::downlevel_defaults();
+            limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("Darkfield presentation"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: limits,
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                },
+                None,
+            ))
+            .context("create WGPU presentation device")?;
+            (device, queue, None)
+        };
         let fault = Arc::new(Mutex::new(None));
-        let errors = Arc::clone(&fault);
-        device.on_uncaptured_error(Box::new(move |error| {
-            if let Ok(mut message) = errors.lock() {
-                message.get_or_insert_with(|| error.to_string());
-            }
-        }));
-        let lost = Arc::clone(&fault);
-        device.set_device_lost_callback(move |reason, detail| {
-            if let Ok(mut message) = lost.lock() {
-                message.get_or_insert_with(|| format!("render device lost: {reason:?}: {detail}"));
-            }
-        });
+        if resident.is_none() {
+            let errors = Arc::clone(&fault);
+            device.on_uncaptured_error(Box::new(move |error| {
+                if let Ok(mut message) = errors.lock() {
+                    message.get_or_insert_with(|| error.to_string());
+                }
+            }));
+            let lost = Arc::clone(&fault);
+            device.set_device_lost_callback(move |reason, detail| {
+                if let Ok(mut message) = lost.lock() {
+                    message
+                        .get_or_insert_with(|| format!("render device lost: {reason:?}: {detail}"));
+                }
+            });
+        }
         let tex_size = wgpu::Extent3d {
             width: w as u32,
             height: h as u32,
             depth_or_array_layers: 1,
         };
+        let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let is_resident = resident.is_some();
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Darkfield cell colors"),
             size: tex_size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            format: if is_resident {
+                wgpu::TextureFormat::Rgba8Unorm
+            } else {
+                srgb
+            },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | if is_resident {
+                    wgpu::TextureUsages::STORAGE_BINDING
+                } else {
+                    wgpu::TextureUsages::COPY_DST
+                },
+            view_formats: if is_resident {
+                std::slice::from_ref(&srgb)
+            } else {
+                &[]
+            },
         });
-        let image = texture.create_view(&Default::default());
+        let image = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(srgb),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Darkfield display interpolation"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -156,12 +221,24 @@ impl Display {
                 },
             ],
         });
+        // Balance the validation scope even if the resident session is unhealthy.
+        let projector = resident
+            .as_ref()
+            .map(|sim| Projector::new(&device, &texture, sim))
+            .transpose();
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            return Err(anyhow!("Darkfield render setup: {error}"));
+        }
+        let projector = projector?;
         if let Some(error) = fault.lock().ok().and_then(|guard| guard.clone()) {
             return Err(anyhow!("Darkfield render setup: {error}"));
         }
         eprintln!(
-            "Darkfield renderer: {} ({:?}, {:?}); simulation: CPU",
-            info.name, info.backend, info.device_type
+            "Darkfield renderer: {} ({:?}, {:?}); simulation: {}",
+            info.name,
+            info.backend,
+            info.device_type,
+            if is_resident { "GPU-resident" } else { "CPU" }
         );
         let mut display = Self {
             surface,
@@ -173,12 +250,17 @@ impl Display {
             view,
             bind,
             pipeline,
-            bytes: vec![0; w * h * 4],
+            bytes: if is_resident {
+                Vec::new()
+            } else {
+                vec![0; w * h * 4]
+            },
             grid: (w, h),
             fault,
+            projector,
         };
         display.resize(size);
-        Ok(display)
+        Ok((display, resident))
     }
 
     pub(super) fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -254,7 +336,12 @@ impl Display {
         (self.grid.0 as u32, self.grid.1 as u32)
     }
 
-    pub(super) fn draw(&mut self, window: &Window, camera: &Camera) -> Result<bool> {
+    pub(super) fn draw(
+        &mut self,
+        window: &Window,
+        camera: &Camera,
+        projection: Option<Projection<'_>>,
+    ) -> Result<bool> {
         if let Some(error) = self.fault.lock().ok().and_then(|guard| guard.clone()) {
             return Err(anyhow!("Darkfield render fault: {error}"));
         }
@@ -284,6 +371,12 @@ impl Display {
             .write_buffer(&self.view, 0, bytemuck::bytes_of(&view_data));
         let view = frame.texture.create_view(&Default::default());
         let mut commands = self.device.create_command_encoder(&Default::default());
+        if let Some((sim, palette, selected)) = projection {
+            self.projector
+                .as_ref()
+                .context("missing GPU projection")?
+                .encode(&self.queue, &mut commands, sim, palette, selected)?;
+        }
         {
             let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Darkfield image"),
@@ -307,6 +400,94 @@ impl Display {
         window.pre_present_notify();
         frame.present();
         Ok(true)
+    }
+}
+
+impl Projector {
+    fn new(device: &wgpu::Device, texture: &wgpu::Texture, sim: &ResidentSim) -> Result<Self> {
+        let (buffers, _) = sim.presentation_state().map_err(|e| anyhow!("{e}"))?;
+        let image = texture.create_view(&wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
+            ..Default::default()
+        });
+        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Marrowlight optical settings"),
+            contents: bytemuck::bytes_of(&Optical::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("marrowlight.wgsl"));
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Marrowlight per-cell projection"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("project"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        let groups = buffers.each_ref().map(|buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Marrowlight resident field"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&image),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: uniforms.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        Ok(Self {
+            uniforms,
+            pipeline,
+            groups,
+        })
+    }
+
+    fn encode(
+        &self,
+        queue: &wgpu::Queue,
+        commands: &mut wgpu::CommandEncoder,
+        sim: &ResidentSim,
+        palette: &Palette,
+        selected: Option<(usize, usize)>,
+    ) -> Result<()> {
+        let (_, current) = sim.presentation_state().map_err(|e| anyhow!("{e}"))?;
+        let (w, h) = sim.dimensions();
+        let mut data = Optical {
+            width: w as u32,
+            height: h as u32,
+            channels: sim.channel_count() as u32,
+            selected: selected.map_or(u32::MAX, |(x, y)| (y * w + x) as u32),
+            colors: [[0.0; 4]; 16],
+        };
+        for (slot, color) in data.colors.iter_mut().zip(&palette.colors) {
+            if let Some(c) = color {
+                *slot = [
+                    f32::from(c.0) / 255.0,
+                    f32::from(c.1) / 255.0,
+                    f32::from(c.2) / 255.0,
+                    1.0,
+                ];
+            }
+        }
+        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&data));
+        let mut pass = commands.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Marrowlight optical projection"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.groups[current], &[]);
+        pass.dispatch_workgroups(data.width.div_ceil(8), data.height.div_ceil(8), 1);
+        Ok(())
     }
 }
 

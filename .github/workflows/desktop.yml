@@ -96,6 +96,23 @@ jobs:
           } finally {
             if (-not $app.HasExited) { Stop-Process -Id $app.Id }
           }
+      - name: Verify GPU-resident presentation on Windows
+        shell: pwsh
+        env:
+          WGPU_BACKEND: dx12
+          PRIMORDIA_GPU_FALLBACK_ADAPTER: 1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Start-Process -FilePath .\target\release\primordia.exe -ArgumentList '--desktop','--resident','--seed','7','--size','132x72','--frames','12' -RedirectStandardOutput windows-marrowlight-presentation.txt -RedirectStandardError windows-marrowlight-renderer.txt -PassThru
+          try {
+            if (-not $app.WaitForExit(45000)) { throw 'Windows GPU-resident presentation timed out' }
+            Get-Content windows-marrowlight-renderer.txt,windows-marrowlight-presentation.txt
+            if ($app.ExitCode -ne 0) { throw "Windows GPU-resident presentation failed: $($app.ExitCode)" }
+            if (-not (Select-String -Path windows-marrowlight-presentation.txt -Pattern 'frames=12 ticks=[1-9][0-9]* seed=0x7 field=132x72 model=marrowlight')) { throw 'No verified Windows GPU-resident frames and ticks' }
+            if (-not (Select-String -Path windows-marrowlight-presentation.txt -Pattern 'uploads=1 readbacks=0$')) { throw 'Unexpected resident field transfers' }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id }
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -105,6 +122,8 @@ jobs:
             windows-renderer.txt
             windows-tidal-presentation.txt
             windows-tidal-renderer.txt
+            windows-marrowlight-presentation.txt
+            windows-marrowlight-renderer.txt
           if-no-files-found: warn
       - name: Smoke the built Windows binary and package a review artifact
         shell: pwsh
@@ -113,7 +132,7 @@ jobs:
           & .\target\release\primordia.exe --headless --seed 7 --size 48x32 --ticks 10 --census --json
           if ($LASTEXITCODE -ne 0) { throw "Headless smoke failed: $LASTEXITCODE" }
           New-Item -ItemType Directory -Path portable | Out-Null
-          Copy-Item target/release/primordia.exe,docs/research/DARKFIELD.md,docs/research/GLASS-ARCHIVE.md,docs/research/TIDAL-LENS.md,docs/research/SPECIMEN-ATLAS.md,docs/research/MANYFOLD.md portable/
+          Copy-Item target/release/primordia.exe,docs/research/DARKFIELD.md,docs/research/GLASS-ARCHIVE.md,docs/research/TIDAL-LENS.md,docs/research/SPECIMEN-ATLAS.md,docs/research/MANYFOLD.md,docs/research/PULSE-WEAVE.md,docs/research/MARROWLIGHT.md portable/
           foreach ($name in @('README.md', 'LICENSE.md')) {
             cmd.exe /d /c "git cat-file blob HEAD:$name > portable\$name"
             if ($LASTEXITCODE -ne 0) { throw "Could not unpack canonical $name" }

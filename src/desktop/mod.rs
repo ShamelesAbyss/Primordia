@@ -1,4 +1,4 @@
-//! Darkfield: a native WGPU presentation of the same CPU simulation as headless.
+//! Darkfield: a native WGPU presentation of the Lenia simulation and Tidal Lens.
 //! The field texture has one texel per simulated cell. Interpolation and shading
 //! change presentation only; this frontend does not change the simulation laws.
 
@@ -52,7 +52,12 @@ pub fn run(opts: &Options) -> Result<()> {
         Scene::Lenia(Box::new(world))
     };
     let event_loop = EventLoop::new().context("create desktop event loop")?;
-    let mut app = Observatory::new(scene, opts.desktop_frames, opts.atlas_out.clone());
+    let mut app = Observatory::new(
+        scene,
+        opts.desktop_frames,
+        opts.atlas_out.clone(),
+        opts.resident,
+    );
     if opts.atlas_out.is_some() {
         if let Scene::Lenia(world) = &app.scene {
             app.atlas.enable(world)?;
@@ -76,11 +81,18 @@ pub fn run(opts: &Options) -> Result<()> {
             h,
             app.scene.model()
         );
+        if let Scene::Resident(sim) = &app.scene {
+            sim.finish_presentation().map_err(|e| anyhow!("{e}"))?;
+            let (uploads, readbacks) = sim.field_transfers();
+            println!("Marrowlight field transfers: uploads={uploads} readbacks={readbacks}");
+        }
     }
     if let Some(path) = &opts.checkpoint_out {
         match &app.scene {
             Scene::Lenia(world) => crate::checkpoint::save_new(path, world)?,
-            Scene::Tidal(_) => bail!("Tidal fields do not use legacy world checkpoints"),
+            Scene::Tidal(_) | Scene::Resident(_) => {
+                bail!("this field does not use CPU world checkpoints")
+            }
         }
     }
     Ok(())
@@ -140,6 +152,7 @@ impl Camera {
 enum Scene {
     Lenia(Box<World>),
     Tidal(Box<tidal::Field>),
+    Resident(Box<crate::gpu::ResidentSim>),
 }
 
 impl Scene {
@@ -147,6 +160,7 @@ impl Scene {
         match self {
             Self::Lenia(world) => (world.w, world.h),
             Self::Tidal(field) => field.dimensions(),
+            Self::Resident(sim) => sim.dimensions(),
         }
     }
 
@@ -154,6 +168,7 @@ impl Scene {
         match self {
             Self::Lenia(world) => world.seed,
             Self::Tidal(field) => field.seed(),
+            Self::Resident(sim) => sim.seed(),
         }
     }
 
@@ -161,6 +176,7 @@ impl Scene {
         match self {
             Self::Lenia(world) => world.tick,
             Self::Tidal(field) => field.tick(),
+            Self::Resident(sim) => sim.tick(),
         }
     }
 
@@ -168,6 +184,7 @@ impl Scene {
         match self {
             Self::Lenia(_) => "primordia-lenia",
             Self::Tidal(field) => field.transport().label(),
+            Self::Resident(_) => "marrowlight",
         }
     }
 
@@ -175,20 +192,26 @@ impl Scene {
         match self {
             Self::Lenia(world) => world.channels,
             Self::Tidal(_) => 1,
+            Self::Resident(sim) => sim.channel_count(),
         }
     }
 
-    fn step(&mut self, scratch: &mut crate::world::CpuScratch) {
+    fn step(&mut self, scratch: &mut crate::world::CpuScratch) -> Result<()> {
         match self {
             Self::Lenia(world) => world.step_with_scratch(scratch),
             Self::Tidal(field) => {
                 field.step();
             }
+            Self::Resident(sim) => sim
+                .advance(1)
+                .map_err(|e| anyhow!("{e}; reopen without --resident for CPU mode"))?,
         }
+        Ok(())
     }
 
     fn inspect(&self, (x, y): (usize, usize)) -> String {
         match self {
+            Self::Resident(_) => format!(" · cell {x},{y} · coordinates only"),
             Self::Lenia(world) => {
                 let i = (y * world.w + x) * world.channels;
                 let (channel, value) = world.cells[i..i + world.channels]
@@ -209,6 +232,10 @@ impl Scene {
     fn note(&self) -> String {
         match self {
             Self::Lenia(_) => String::new(),
+            Self::Resident(sim) => {
+                let (up, down) = sim.field_transfers();
+                format!(" · GPU-resident · field ↑{up} ↓{down}")
+            }
             Self::Tidal(field) => format!(
                 " · {} · mass {:.5}",
                 field.transport().label(),
@@ -221,6 +248,7 @@ impl Scene {
 struct Observatory {
     scene: Scene,
     cpu_scratch: crate::world::CpuScratch,
+    prefer_resident: bool,
     atlas: atlas::Atlas,
     window: Option<Arc<Window>>,
     display: Option<display::Display>,
@@ -242,7 +270,12 @@ struct Observatory {
 }
 
 impl Observatory {
-    fn new(scene: Scene, frame_limit: Option<u64>, atlas_out: Option<PathBuf>) -> Self {
+    fn new(
+        scene: Scene,
+        frame_limit: Option<u64>,
+        atlas_out: Option<PathBuf>,
+        prefer_resident: bool,
+    ) -> Self {
         let now = Instant::now();
         let palette_choice = PaletteChoice::Auto;
         let palette = Palette::build(
@@ -253,6 +286,7 @@ impl Observatory {
         Self {
             scene,
             cpu_scratch: crate::world::CpuScratch::default(),
+            prefer_resident,
             atlas: atlas::Atlas::new(atlas_out),
             window: None,
             display: None,
@@ -279,10 +313,11 @@ impl Observatory {
         event_loop.exit();
     }
 
-    fn step(&mut self) {
-        self.scene.step(&mut self.cpu_scratch);
+    fn step(&mut self) -> Result<()> {
+        self.scene.step(&mut self.cpu_scratch)?;
         self.needs_upload = true;
         self.dirty = true;
+        Ok(())
     }
 
     fn title(&self) -> String {
@@ -322,7 +357,9 @@ impl Observatory {
             Key::Named(NamedKey::ArrowDown) => self.camera.pan(0.0, 0.10),
             Key::Character("n" | "N") => {
                 self.paused = true;
-                self.step();
+                if let Err(error) = self.step() {
+                    self.fail(event_loop, error);
+                }
             }
             Key::Character("p" | "P") => {
                 self.palette_choice = self.palette_choice.next();
@@ -361,6 +398,7 @@ impl Observatory {
         let Some(renderer) = &mut self.display else {
             return Ok(());
         };
+        let mut projection = None;
         if self.needs_upload {
             match &self.scene {
                 Scene::Lenia(world) => renderer.upload(
@@ -370,11 +408,12 @@ impl Observatory {
                     self.atlas.contour(self.scene.dimensions()),
                 ),
                 Scene::Tidal(field) => renderer.upload_tidal(field, &self.palette, self.specimen),
+                Scene::Resident(sim) => projection = Some((&**sim, &self.palette, self.specimen)),
             }
-            self.needs_upload = false;
         }
-        let visible = renderer.draw(window, &self.camera)?;
+        let visible = renderer.draw(window, &self.camera, projection)?;
         if visible {
+            self.needs_upload = false;
             self.presented += 1;
             self.dirty = false;
         }
@@ -404,8 +443,27 @@ impl ApplicationHandler for Observatory {
             .map_err(anyhow::Error::from)
             .and_then(|window| {
                 let (w, h) = self.scene.dimensions();
-                let display = display::Display::new(window.clone(), w, h)?;
+                let attempt = if self.prefer_resident {
+                    let seed = self.scene.seed();
+                    let world = World::from_seed(seed, w, h, None);
+                    Some(display::Display::new(window.clone(), w, h, Some(world)))
+                } else {
+                    None
+                };
+                let (display, resident) = match attempt {
+                    Some(Ok(pair)) => pair,
+                    Some(Err(error)) => {
+                        eprintln!("Marrowlight unavailable, using CPU before any simulation ticks: {error:#}");
+                        self.prefer_resident = false;
+                        display::Display::new(window.clone(), w, h, None)?
+                    }
+                    None => display::Display::new(window.clone(), w, h, None)?,
+                };
+                if let Some(resident) = resident {
+                    self.scene = Scene::Resident(Box::new(resident));
+                }
                 Ok((window, display))
+
             });
         match result {
             Ok((window, display)) => {
@@ -419,7 +477,15 @@ impl ApplicationHandler for Observatory {
         }
     }
 
-    fn suspended(&mut self, _: &ActiveEventLoop) {
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if matches!(self.scene, Scene::Resident(_)) {
+            self.fail(
+                event_loop,
+                anyhow!(
+                    "native surface suspended; resident field cannot be restored automatically"
+                ),
+            );
+        }
         self.display = None;
         self.window = None;
     }
@@ -491,7 +557,10 @@ impl ApplicationHandler for Observatory {
             return;
         }
         if !self.paused && now >= self.next_tick {
-            self.step();
+            if let Err(error) = self.step() {
+                self.fail(event_loop, error);
+                return;
+            }
             // Drop scheduling debt instead of running unbounded catch-up on the UI thread.
             self.next_tick = Instant::now() + TICK_INTERVAL;
         }
