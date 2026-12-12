@@ -3,6 +3,7 @@
 use std::{fmt, path::PathBuf};
 
 use crate::census::MAX_CENSUS_CELLS;
+use crate::tidal::{self, Transport};
 
 /// What the binary should do after parsing arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +38,7 @@ pub struct Options {
     pub desktop_frames: Option<u64>,
     pub checkpoint_in: Option<PathBuf>,
     pub checkpoint_out: Option<PathBuf>,
+    pub tidal: Option<Transport>,
     /// Headless: simulate on the GPU backend (`--features gpu` builds).
     pub gpu: bool,
     /// GPU detail factor (1 = same grid as the CPU, 2-3 = finer grid).
@@ -56,6 +58,7 @@ impl Default for Options {
             desktop_frames: None,
             checkpoint_in: None,
             checkpoint_out: None,
+            tidal: None,
             gpu: false,
             detail: 1,
         }
@@ -84,6 +87,8 @@ OPTIONS:
         --headless         Simulate without the terminal UI and print a report
         --desktop          Open the native Darkfield observatory (desktop build)
         --frames <N>       Desktop smoke test: exit after N presented frames
+        --tidal            Experimental closed conservative transport (headless or desktop)
+        --tidal-control    Matched diffusion-only control (same initial field)
     -t, --ticks <N>        Ticks to simulate in headless mode [default: 600]
         --size <WxH>       Field size for headless mode [default: 132x72]
         --json             Headless report as JSON
@@ -146,6 +151,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
             "-V" | "--version" => return Ok(Command::Version),
             "--headless" => headless = true,
             "--desktop" => desktop = true,
+            "--tidal" | "--tidal-control" => {
+                if opts.tidal.is_some() {
+                    return Err(CliError("choose either --tidal or --tidal-control".into()));
+                }
+                opts.tidal = Some(if flag == "--tidal" {
+                    Transport::Tidal
+                } else {
+                    Transport::Diffusion
+                });
+            }
             "--frames" => {
                 let frames = parse_u64(&flag, value())?;
                 if !(1..=600).contains(&frames) {
@@ -184,6 +199,29 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, CliErro
                 size_set = true;
             }
             other => return Err(CliError(format!("unknown argument '{other}'\n\n{USAGE}"))),
+        }
+    }
+
+    if opts.tidal.is_some() {
+        if (!headless && !desktop)
+            || diagnose
+            || opts.gpu
+            || opts.detail != 1
+            || opts.census
+            || opts.checkpoint_in.is_some()
+            || opts.checkpoint_out.is_some()
+        {
+            return Err(CliError("Tidal modes require --headless or --desktop and do not use legacy GPU/detail, Census or checkpoints".into()));
+        }
+        let count = tidal::validate_grid(opts.width, opts.height)
+            .map_err(|error| CliError(error.to_string()))?;
+        if headless
+            && (opts.ticks > tidal::MAX_HEADLESS_TICKS
+                || opts.ticks.saturating_mul(count as u64) > tidal::MAX_CELL_STEPS)
+        {
+            return Err(CliError(
+                "Tidal headless work is limited to 50000 ticks and 200 million cell-steps".into(),
+            ));
         }
     }
 

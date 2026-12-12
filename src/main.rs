@@ -67,6 +67,31 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Command::Headless(opts) => {
+            if let Some(transport) = opts.tidal {
+                let seed = opts.seed.unwrap_or_else(primordia::tidal::seed_from_clock);
+                let mut field =
+                    primordia::tidal::Field::seeded(seed, opts.width, opts.height, transport)?;
+                let emit = |r: primordia::tidal::Observation| -> Result<()> {
+                    if opts.json {
+                        println!("{}", serde_json::to_string(&r)?);
+                    } else {
+                        println!("{}", r.human());
+                    }
+                    Ok(())
+                };
+                let mut moved = 0.0;
+                while field.tick() < opts.ticks {
+                    moved = field.step();
+                    if opts.report_every > 0
+                        && field.tick().is_multiple_of(opts.report_every)
+                        && field.tick() < opts.ticks
+                    {
+                        emit(field.observe(moved))?;
+                    }
+                }
+                emit(field.observe(moved))?;
+                return Ok(());
+            }
             let emit = |report: &headless::Report| {
                 if opts.json {
                     println!("{}", serde_json::to_string(report).unwrap_or_default());

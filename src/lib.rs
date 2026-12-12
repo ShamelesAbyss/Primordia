@@ -17,6 +17,7 @@ pub mod genome;
 pub mod gpu;
 pub mod headless;
 pub mod naturalist;
+pub mod tidal;
 pub mod ui;
 pub mod world;
 

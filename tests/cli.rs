@@ -209,3 +209,60 @@ fn checkpoint_cli_resumes_with_identical_reports_and_refuses_to_clobber() {
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();
 }
+
+#[test]
+fn tidal_cli_runs_the_matched_control_and_rejects_mixed_modes() {
+    let run = |mode| {
+        let out = primordia(&[
+            "--headless",
+            mode,
+            "--seed",
+            "7",
+            "--size",
+            "37x24",
+            "--ticks",
+            "30",
+            "--every",
+            "10",
+            "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let tide = run("--tidal");
+    let control = run("--tidal-control");
+    assert_eq!(tide.len(), 3);
+    assert_eq!(tide, run("--tidal"));
+    for (i, (a, b)) in tide.iter().zip(&control).enumerate() {
+        assert_eq!(a["tick"], 10 * (i + 1));
+        assert_eq!(a["mass_initial"], b["mass_initial"]);
+        assert!(a["mass_residual"].as_f64().unwrap().abs() < 1e-10);
+        assert!(b["mass_residual"].as_f64().unwrap().abs() < 1e-10);
+        assert_ne!(a["density_variance"], b["density_variance"]);
+    }
+    for args in [
+        &["--tidal"][..],
+        &["--headless", "--tidal", "--tidal-control"],
+        &["--headless", "--tidal", "--gpu"],
+        &["--headless", "--tidal", "--checkpoint-out", "invalid.json"],
+        &["--headless", "--tidal", "--census"],
+        &[
+            "--headless",
+            "--tidal",
+            "--size",
+            "512x288",
+            "--ticks",
+            "50000",
+        ],
+    ] {
+        assert_eq!(primordia(args).status.code(), Some(2), "{args:?}");
+    }
+}

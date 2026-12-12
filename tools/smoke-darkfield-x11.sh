@@ -20,6 +20,13 @@ timeout 45s "$bin" --desktop --checkpoint-in "$out/opening.world.json" --frames 
 resumed_tick="$(sed -En 's/.*frames=12 ticks=([0-9]+).*/\1/p' "$out/resumed-presentation.txt")"
 [[ "$resumed_tick" =~ ^[0-9]+$ && "$resumed_tick" -gt "$checkpoint_tick" ]]
 
+timeout 45s "$bin" --desktop --tidal --seed 7 --size 132x72 --frames 12 > "$out/tidal-presentation.txt" 2>&1 || {
+    status=$?
+    cat "$out/tidal-presentation.txt" >&2
+    exit "$status"
+}
+grep -Eq 'frames=12 ticks=[1-9][0-9]* seed=0x7 field=132x72 model=tidal-lens' "$out/tidal-presentation.txt"
+
 "$bin" --desktop --seed 7 --size 132x72 > "$out/interactive.txt" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT

@@ -5,6 +5,7 @@
 mod display;
 
 use crate::cli::Options;
+use crate::tidal;
 use crate::ui::palette::{Palette, PaletteChoice};
 use crate::World;
 use anyhow::{anyhow, bail, Context, Result};
@@ -30,16 +31,26 @@ pub fn run(opts: &Options) -> Result<()> {
     {
         bail!("Darkfield grid exceeds safe desktop dimensions");
     }
-    let world = if let Some(path) = &opts.checkpoint_in {
-        crate::checkpoint::load(path)?
+    let scene = if let Some(transport) = opts.tidal {
+        Scene::Tidal(Box::new(tidal::Field::seeded(
+            opts.seed.unwrap_or_else(tidal::seed_from_clock),
+            opts.width,
+            opts.height,
+            transport,
+        )?))
     } else {
-        match opts.seed {
-            Some(seed) => World::from_seed(seed, opts.width, opts.height, None),
-            None => World::new(opts.width, opts.height, None),
-        }
+        let world = if let Some(path) = &opts.checkpoint_in {
+            crate::checkpoint::load(path)?
+        } else {
+            match opts.seed {
+                Some(seed) => World::from_seed(seed, opts.width, opts.height, None),
+                None => World::new(opts.width, opts.height, None),
+            }
+        };
+        Scene::Lenia(Box::new(world))
     };
     let event_loop = EventLoop::new().context("create desktop event loop")?;
-    let mut app = Observatory::new(world, opts.desktop_frames);
+    let mut app = Observatory::new(scene, opts.desktop_frames);
     event_loop.run_app(&mut app).context("native event loop")?;
     if let Some(error) = app.failure.take() {
         return Err(error);
@@ -48,13 +59,22 @@ pub fn run(opts: &Options) -> Result<()> {
         if app.presented != wanted {
             bail!("Darkfield closed before presenting all {wanted} requested frames");
         }
+        let (w, h) = app.scene.dimensions();
         println!(
-            "Darkfield verified presentation: frames={} ticks={} seed={:#x} field={}x{}",
-            app.presented, app.world.tick, app.world.seed, app.world.w, app.world.h
+            "Darkfield verified presentation: frames={} ticks={} seed={:#x} field={}x{} model={}",
+            app.presented,
+            app.scene.tick(),
+            app.scene.seed(),
+            w,
+            h,
+            app.scene.model()
         );
     }
     if let Some(path) = &opts.checkpoint_out {
-        crate::checkpoint::save_new(path, &app.world)?;
+        match &app.scene {
+            Scene::Lenia(world) => crate::checkpoint::save_new(path, world)?,
+            Scene::Tidal(_) => bail!("Tidal fields do not use legacy world checkpoints"),
+        }
     }
     Ok(())
 }
@@ -110,8 +130,89 @@ impl Camera {
     }
 }
 
+enum Scene {
+    Lenia(Box<World>),
+    Tidal(Box<tidal::Field>),
+}
+
+impl Scene {
+    fn dimensions(&self) -> (usize, usize) {
+        match self {
+            Self::Lenia(world) => (world.w, world.h),
+            Self::Tidal(field) => field.dimensions(),
+        }
+    }
+
+    fn seed(&self) -> u64 {
+        match self {
+            Self::Lenia(world) => world.seed,
+            Self::Tidal(field) => field.seed(),
+        }
+    }
+
+    fn tick(&self) -> u64 {
+        match self {
+            Self::Lenia(world) => world.tick,
+            Self::Tidal(field) => field.tick(),
+        }
+    }
+
+    fn model(&self) -> &'static str {
+        match self {
+            Self::Lenia(_) => "primordia-lenia",
+            Self::Tidal(field) => field.transport().label(),
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Lenia(world) => world.channels,
+            Self::Tidal(_) => 1,
+        }
+    }
+
+    fn step(&mut self) {
+        match self {
+            Self::Lenia(world) => world.step(),
+            Self::Tidal(field) => {
+                field.step();
+            }
+        }
+    }
+
+    fn inspect(&self, (x, y): (usize, usize)) -> String {
+        match self {
+            Self::Lenia(world) => {
+                let i = (y * world.w + x) * world.channels;
+                let (channel, value) = world.cells[i..i + world.channels]
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap_or((0, 0.0));
+                format!(" · cell {x},{y} · channel {channel}: {value:.3}")
+            }
+            Self::Tidal(field) => {
+                let i = y * field.dimensions().0 + x;
+                format!(" · cell {x},{y} · density {:.4}", field.density()[i])
+            }
+        }
+    }
+
+    fn note(&self) -> String {
+        match self {
+            Self::Lenia(_) => String::new(),
+            Self::Tidal(field) => format!(
+                " · {} · mass {:.5}",
+                field.transport().label(),
+                field.mass()
+            ),
+        }
+    }
+}
+
 struct Observatory {
-    world: World,
+    scene: Scene,
     window: Option<Arc<Window>>,
     display: Option<display::Display>,
     palette_choice: PaletteChoice,
@@ -132,16 +233,16 @@ struct Observatory {
 }
 
 impl Observatory {
-    fn new(world: World, frame_limit: Option<u64>) -> Self {
+    fn new(scene: Scene, frame_limit: Option<u64>) -> Self {
         let now = Instant::now();
         let palette_choice = PaletteChoice::Auto;
         let palette = Palette::build(
-            palette_choice.resolve(world.seed),
-            world.seed,
-            world.channels,
+            palette_choice.resolve(scene.seed()),
+            scene.seed(),
+            scene.channels(),
         );
         Self {
-            world,
+            scene,
             window: None,
             display: None,
             palette_choice,
@@ -168,7 +269,7 @@ impl Observatory {
     }
 
     fn step(&mut self) {
-        self.world.step();
+        self.scene.step();
         self.needs_upload = true;
         self.dirty = true;
     }
@@ -182,21 +283,12 @@ impl Observatory {
         let mode = if self.paused { "PAUSED" } else { "live" };
         let inspected = self
             .specimen
-            .map(|(x, y)| {
-                let i = (y * self.world.w + x) * self.world.channels;
-                let phase = &self.world.cells[i..i + self.world.channels];
-                let (channel, value) = phase
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .unwrap_or((0, 0.0));
-                format!(" · cell {x},{y} · channel {channel}: {value:.3}")
-            })
+            .map(|site| self.scene.inspect(site))
             .unwrap_or_default();
+        let model_note = self.scene.note();
         format!(
-            "Primordia | Darkfield · {mode} · {:#x} / tick {} · {:.1}× {view} · {}{inspected} | Space pause · N step · P palette · L cells",
-            self.world.seed, self.world.tick, self.camera.zoom, self.palette.scheme.name()
+            "Primordia | Darkfield · {mode} · {:#x} / tick {} · {:.1}× {view} · {}{inspected}{model_note} | Space pause · N step · P palette · L cells",
+            self.scene.seed(), self.scene.tick(), self.camera.zoom, self.palette.scheme.name()
         )
     }
 
@@ -218,9 +310,9 @@ impl Observatory {
             Key::Character("p" | "P") => {
                 self.palette_choice = self.palette_choice.next();
                 self.palette = Palette::build(
-                    self.palette_choice.resolve(self.world.seed),
-                    self.world.seed,
-                    self.world.channels,
+                    self.palette_choice.resolve(self.scene.seed()),
+                    self.scene.seed(),
+                    self.scene.channels(),
                 );
                 self.needs_upload = true;
             }
@@ -242,7 +334,10 @@ impl Observatory {
             return Ok(());
         };
         if self.needs_upload {
-            renderer.upload(&self.world, &self.palette, self.specimen);
+            match &self.scene {
+                Scene::Lenia(world) => renderer.upload(world, &self.palette, self.specimen),
+                Scene::Tidal(field) => renderer.upload_tidal(field, &self.palette, self.specimen),
+            }
             self.needs_upload = false;
         }
         let visible = renderer.draw(window, &self.camera)?;
@@ -275,7 +370,8 @@ impl ApplicationHandler for Observatory {
             .map(Arc::new)
             .map_err(anyhow::Error::from)
             .and_then(|window| {
-                let display = display::Display::new(window.clone(), self.world.w, self.world.h)?;
+                let (w, h) = self.scene.dimensions();
+                let display = display::Display::new(window.clone(), w, h)?;
                 Ok((window, display))
             });
         match result {
@@ -321,11 +417,9 @@ impl ApplicationHandler for Observatory {
                 ..
             } => {
                 if let Some(window) = self.window.as_ref() {
-                    self.specimen = self.camera.at(
-                        self.cursor,
-                        window.inner_size(),
-                        (self.world.w, self.world.h),
-                    );
+                    self.specimen =
+                        self.camera
+                            .at(self.cursor, window.inner_size(), self.scene.dimensions());
                     self.needs_upload = true;
                     self.dirty = true;
                     self.next_title = Instant::now();

@@ -200,6 +200,43 @@ impl Display {
         specimen: Option<(usize, usize)>,
     ) {
         encode_field(world, palette, specimen, &mut self.bytes);
+        self.send_texels();
+    }
+
+    pub(super) fn upload_tidal(
+        &mut self,
+        field: &crate::tidal::Field,
+        palette: &Palette,
+        selected: Option<(usize, usize)>,
+    ) {
+        let selected = selected.map(|(x, y)| y * self.grid.0 + x);
+        let tone = palette
+            .colors
+            .first()
+            .copied()
+            .flatten()
+            .unwrap_or(crate::ui::color::Rgb(120, 190, 255));
+        for (i, (&mass, out)) in field
+            .density()
+            .iter()
+            .zip(self.bytes.chunks_exact_mut(4))
+            .enumerate()
+        {
+            // Fixed optical scale. Interpolation and saturation do not change mass.
+            let exposure = (1.0 - (-4.0 * mass).exp()).clamp(0.0, 1.0);
+            let peak = exposure.powi(4) * 0.8;
+            for (slot, hue) in out[..3].iter_mut().zip([tone.0, tone.1, tone.2]) {
+                *slot = (exposure * f64::from(hue) * (1.0 - peak) + peak * 255.0).round() as u8;
+            }
+            if selected == Some(i) {
+                out[..3].copy_from_slice(&[245, 220, 255]);
+            }
+            out[3] = (exposure * 255.0).round() as u8;
+        }
+        self.send_texels();
+    }
+
+    fn send_texels(&self) {
         self.queue.write_texture(
             self.texture.as_image_copy(),
             &self.bytes,

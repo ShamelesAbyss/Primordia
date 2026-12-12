@@ -80,6 +80,20 @@ Use the default CPU build. These are source-build instructions, not a claim of v
 
 The interface includes seed-derived palettes, motion trails, relief and bloom lighting, a deep-sea backdrop, truecolor/256-color output, live telemetry and a mouse-controlled brush. Use `v` to change views and `P` to change palettes. Press `p` to export an ANSI snapshot and a PPM field image.
 
+### Darkfield native preview
+
+In the development build, Darkfield opens a Rust/WGPU window onto the CPU
+field. Pause and step the simulation, zoom and pan, select an individual
+cell, and switch between optical shading and the exact simulated cell grid.
+
+```sh
+cargo run --release --locked --features desktop -- --desktop --seed 7
+```
+
+See [Darkfield controls and native verification](docs/research/DARKFIELD.md)
+and [Glass Archive](docs/research/GLASS-ARCHIVE.md) for resuming a world.
+The existing terminal and headless modes remain available.
+
 ### Explore, intervene, remember
 
 | System | Function |
@@ -91,7 +105,14 @@ The interface includes seed-derived palettes, motion trails, relief and bloom li
 | **Census** | Segment toroidal fields, track organism candidates and measure morphology, motion and diversity. |
 | **Naturalist** | Classify observed specimens by fingerprints and build a persistent taxonomy with portraits and Markdown export. |
 
-Census and Naturalist are available as library modules; the current interactive and headless entry points do not expose their complete workflows. These are computational classifications, not evidence of biological life. Flow Lenia, evolving cosmic laws and multiverse-level selection are research directions, not shipped physics modes.
+The optional headless `--census` report follows sampled candidate structures
+without changing the field. The full Naturalist catalogue remains a library
+workflow. These are computational classifications, not evidence of
+biological life.
+
+[Tidal Lens](docs/research/TIDAL-LENS.md) is a separate experimental
+mass-transport model with a matched diffusion control. It is not an
+implementation of Flow-Lenia and does not replace Primordia’s default laws.
 
 ### Controls
 
@@ -226,6 +247,8 @@ The repository includes deterministic CPU tests, reference Lenia checks, genome 
 | [Mathematical foundations](docs/MATH.md) | Field equations, classical Lenia, census metrics and limitations |
 | [Architecture](docs/ARCHITECTURE.md) | Module boundaries, persistence and data flow |
 | [GPU engineering](docs/GPU.md) | Resident state, parity, detail mode and diagnostics |
+| [Operation Apotheosis](docs/research/APOTHEOSIS.md) | Baseline samples, lineage audit and experiment notes |
+| [Tidal Lens](docs/research/TIDAL-LENS.md) | Conservative transport and matched controls |
 | [Changelog](CHANGELOG.md) | Version history and known issues |
 | [Visual identity](docs/BRAND.md) | Logo, colors, art direction and asset usage |
 
